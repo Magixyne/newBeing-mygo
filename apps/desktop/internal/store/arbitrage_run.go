@@ -1,0 +1,603 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/shopspring/decimal"
+)
+
+func (s *Store) FreezeArb(ctx context.Context, draft engine.ArbDraft) (engine.ArbSpec, error) {
+	if !engine.ValidHypothesis(draft.Hypothesis) {
+		return engine.ArbSpec{}, errors.New("hypothesis must have 10–1000 characters")
+	}
+	var spec engine.ArbSpec
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		if err := liveAllowed(ctx, tx); err != nil {
+			return err
+		}
+		meta, events, err := readArbDataset(ctx, tx, draft.DatasetID)
+		if err != nil {
+			return err
+		}
+		if !hasArbProvenance(meta, draft.Evidence.Dataset) {
+			return errors.New("experiment requires a valid dataset and matching provenance")
+		}
+		if draft.Sample == nil {
+			draft.Sample = &engine.Sample{StartAt: meta.StartAt, EndAt: meta.EndAt}
+		}
+		if _, err := selectArbSample(meta, events, draft.Sample); err != nil {
+			return err
+		}
+		if len(draft.InstrumentKeys) == 0 {
+			for _, leg := range draft.Legs {
+				draft.InstrumentKeys = append(draft.InstrumentKeys, leg.Instrument)
+			}
+			for _, capital := range draft.Capital {
+				for _, inventory := range capital.Inventory {
+					draft.InstrumentKeys = append(draft.InstrumentKeys, inventory.Instrument)
+				}
+			}
+		}
+		slices.Sort(draft.InstrumentKeys)
+		draft.InstrumentKeys = slices.Compact(draft.InstrumentKeys)
+		if len(draft.InstrumentKeys) > 16 {
+			return errors.New("too many frozen instruments")
+		}
+		rules := map[string]engine.InstrumentRule{}
+		refs := map[string]string{}
+		for _, key := range draft.InstrumentKeys {
+			candidates, err := arbRules(ctx, tx, key)
+			if err != nil {
+				return err
+			}
+			for _, c := range candidates {
+				if engine.RuleVisible(c.Rule, draft.Sample.StartAt) {
+					rules[key], refs[key] = c.Rule, c.Hash
+					break
+				}
+			}
+			if _, ok := rules[key]; !ok {
+				return fmt.Errorf("no applicable instrument rule: %s", key)
+			}
+		}
+		if draft.ParentID != nil {
+			if _, err := readArbSpec(ctx, tx, *draft.ParentID); err != nil {
+				return fmt.Errorf("parent spec: %w", err)
+			}
+		}
+		spec = engine.ArbSpec{ArbDraft: draft, Implementation: engine.ArbImplementation(), RuleHashes: refs}
+		if _, err := engine.NewArbEngine(spec, rules, meta.Quality.HasDepth); err != nil {
+			return err
+		}
+		spec, err = putArbSpec(ctx, tx, spec)
+		return err
+	})
+	return spec, err
+}
+
+func identifyArbSpec(spec engine.ArbSpec) (string, error) {
+	spec.ID, spec.CreatedAt = "", ""
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	return datasetID(raw), nil
+}
+
+func putArbSpec(ctx context.Context, tx *sql.Tx, spec engine.ArbSpec) (engine.ArbSpec, error) {
+	id, err := identifyArbSpec(spec)
+	if err != nil {
+		return spec, err
+	}
+	existing, err := readArbSpec(ctx, tx, id)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return spec, err
+	}
+	spec.ID, spec.CreatedAt = id, time.Now().UTC().Format(time.RFC3339Nano)
+	payload, err := json.Marshal(spec)
+	if err != nil {
+		return spec, err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO desktop_arb_specs VALUES (?,?,?,?,?)", spec.ID, spec.ParentID, spec.DatasetID, spec.CreatedAt, payload)
+	return spec, err
+}
+
+func readArbSpec(ctx context.Context, q queryer, id string) (engine.ArbSpec, error) {
+	spec, err := decode[engine.ArbSpec](q.QueryRowContext(ctx, "SELECT payload FROM desktop_arb_specs WHERE id=?", id))
+	if err != nil {
+		return spec, err
+	}
+	hash, err := identifyArbSpec(spec)
+	if err != nil {
+		return spec, err
+	}
+	if hash != id || spec.ID != id {
+		return spec, errors.New("frozen experiment fails its digest validation")
+	}
+	return spec, nil
+}
+
+func (s *Store) ArbSpec(ctx context.Context, id string) (engine.ArbSpec, error) {
+	if err := s.LiveAllowed(ctx); err != nil {
+		return engine.ArbSpec{}, err
+	}
+	spec, err := readArbSpec(ctx, s.db, id)
+	if err != nil {
+		return spec, err
+	}
+	return spec, s.LiveAllowed(ctx)
+}
+func (s *Store) ArbSpecs(ctx context.Context) ([]engine.ArbSpec, error) {
+	return readLocalList[engine.ArbSpec](ctx, s, "SELECT payload FROM desktop_arb_specs ORDER BY created_at DESC LIMIT 100")
+}
+
+func selectArbSample(meta ArbDataset, events []engine.MarketEvent, sample *engine.Sample) ([]engine.MarketEvent, error) {
+	if sample == nil || sample.StartAt < meta.StartAt || sample.EndAt > meta.EndAt || sample.EndAt <= sample.StartAt {
+		return nil, errors.New("sample must be an increasing interval inside the recorded dataset")
+	}
+	start, _ := slices.BinarySearchFunc(events, sample.StartAt, func(e engine.MarketEvent, t int64) int {
+		if e.ObservedAt < t {
+			return -1
+		}
+		return 1
+	})
+	end, _ := slices.BinarySearchFunc(events, sample.EndAt, func(e engine.MarketEvent, t int64) int {
+		if e.ObservedAt <= t {
+			return -1
+		}
+		return 1
+	})
+	if start >= end {
+		return nil, errors.New("sample contains no recorded events")
+	}
+	return events[start:end], nil
+}
+
+func (s *Store) boundRules(ctx context.Context, spec engine.ArbSpec) (map[string]engine.InstrumentRule, error) {
+	rules := map[string]engine.InstrumentRule{}
+	for key, hash := range spec.RuleHashes {
+		var raw []byte
+		if err := s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_arb_rules WHERE hash=? AND instrument=?", hash, key).Scan(&raw); err != nil {
+			return nil, err
+		}
+		if datasetID(raw) != hash {
+			return nil, errors.New("frozen instrument rule hash mismatch")
+		}
+		var r engine.InstrumentRule
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		rules[key] = r
+	}
+	return rules, nil
+}
+
+type ArbRunOptions struct {
+	Resume          bool `json:"resume,omitempty"`
+	StopAfter       int  `json:"stop_after_events,omitempty"`
+	CheckpointEvery int  `json:"checkpoint_every,omitempty"`
+}
+
+type ArbRun struct {
+	RunID       string            `json:"runId"`
+	Status      string            `json:"status"`
+	Applied     int               `json:"appliedEvents"`
+	EventCursor string            `json:"eventCursor,omitempty"`
+	PrefixHash  string            `json:"checkpointHash,omitempty"`
+	Report      *engine.ArbReport `json:"report,omitempty"`
+	Revision    int               `json:"-"`
+}
+
+func (s *Store) ArbRun(ctx context.Context, id string) (ArbRun, error) {
+	if err := s.LiveAllowed(ctx); err != nil {
+		return ArbRun{}, err
+	}
+	r, err := readArbRun(ctx, s.db, id)
+	if err != nil {
+		return r, err
+	}
+	return r, s.LiveAllowed(ctx)
+}
+
+func readArbRun(ctx context.Context, q queryer, id string) (ArbRun, error) {
+	var r ArbRun
+	var raw []byte
+	var revision int
+	if err := q.QueryRowContext(ctx, "SELECT payload,revision FROM desktop_arb_runs WHERE spec_id=?", id).Scan(&raw, &revision); err != nil {
+		return r, err
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return r, err
+	}
+	r.Revision = revision
+	return r, nil
+}
+
+func (s *Store) ArbRuns(ctx context.Context) ([]ArbRun, error) {
+	return readLocalList[ArbRun](ctx, s, "SELECT payload FROM desktop_arb_runs ORDER BY rowid DESC LIMIT 100")
+}
+
+func (s *Store) RunArb(ctx context.Context, id string, options ArbRunOptions) (ArbRun, error) {
+	if options.StopAfter < 0 || options.CheckpointEvery < 0 {
+		return ArbRun{}, errors.New("checkpoint budget cannot be negative")
+	}
+	spec, err := s.ArbSpec(ctx, id)
+	if err != nil {
+		return ArbRun{}, err
+	}
+	prior, err := s.ArbRun(ctx, id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return prior, err
+	}
+	if prior.Report != nil {
+		return prior, nil
+	}
+	if options.Resume && prior.Revision == 0 {
+		return prior, errors.New("this experiment has no resumable checkpoint")
+	}
+	if spec.Implementation != engine.ArbImplementation() {
+		return prior, errors.New("engine implementation changed; freeze a new experiment on this build")
+	}
+	meta, events, err := s.ArbDataset(ctx, spec.DatasetID)
+	if err != nil {
+		return prior, err
+	}
+	if !hasArbProvenance(meta, spec.Evidence.Dataset) {
+		return prior, errors.New("frozen dataset quality or provenance changed")
+	}
+	events, err = selectArbSample(meta, events, spec.Sample)
+	if err != nil {
+		return prior, err
+	}
+	rules, err := s.boundRules(ctx, spec)
+	if err != nil {
+		return prior, err
+	}
+	sim, err := engine.NewArbEngine(spec, rules, meta.Quality.HasDepth)
+	if err != nil {
+		return prior, err
+	}
+	revision := prior.Revision
+	run := ArbRun{RunID: id, Status: "running", Revision: revision}
+	prefix := sha256.New()
+	prefix.Write([]byte("newbeing-arbitrage-prefix-v1\n"))
+	filled := 0
+	current := 0
+	for i, event := range events {
+		if err := ctx.Err(); err != nil {
+			return run, err
+		}
+		if err := sim.Apply(event); err != nil {
+			return run, err
+		}
+		run.Applied, run.EventCursor = i+1, event.ID
+		fills := sim.FillsSince(filled)
+		for _, fill := range fills {
+			raw, err := json.Marshal(fill)
+			if err != nil {
+				return run, err
+			}
+			prefix.Write(raw)
+			prefix.Write([]byte("\n"))
+		}
+		filled += len(fills)
+		if options.Resume && run.Applied <= prior.Applied {
+			if run.Applied == prior.Applied && (prior.EventCursor != event.ID || prior.PrefixHash != arbCheckpointHash(event.ID, i+1, prefix.Sum(nil), sim)) {
+				return prior, errors.New("checkpoint prefix diverged; saved run was preserved")
+			}
+			continue
+		}
+		current++
+		every := options.CheckpointEvery
+		if every == 0 {
+			every = 500
+		}
+		stopping := options.StopAfter > 0 && current >= options.StopAfter
+		if stopping || current%every == 0 {
+			run.Status = "running"
+			if stopping {
+				run.Status = "paused"
+			}
+			run.PrefixHash = arbCheckpointHash(event.ID, i+1, prefix.Sum(nil), sim)
+			if err := s.putArbRun(ctx, &run, nil); err != nil {
+				return run, err
+			}
+			if stopping {
+				return run, nil
+			}
+		}
+	}
+	if options.Resume && prior.Applied > len(events) {
+		return prior, errors.New("checkpoint exceeds the recorded sample")
+	}
+	report := sim.Finish()
+	reportRaw, err := json.Marshal(report)
+	if err != nil {
+		return run, err
+	}
+	report.OutcomeID = datasetID(reportRaw)
+	run.Report, run.Status = &report, report.Status
+	run.PrefixHash = ""
+	if err := s.putArbRun(ctx, &run, sim.Fills()); err != nil {
+		return run, err
+	}
+	return run, nil
+}
+
+func arbCheckpointHash(cursor string, count int, encoded []byte, sim *engine.ArbEngine) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%d\n%s\n", count, cursor)
+	h.Write(encoded)
+	h.Write(sim.CheckpointState())
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (s *Store) putArbRun(ctx context.Context, run *ArbRun, fills []engine.ArbFill) error {
+	raw, err := json.Marshal(run)
+	if err != nil {
+		return err
+	}
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		if err := liveAllowed(ctx, tx); err != nil {
+			return err
+		}
+		revision := run.Revision + 1
+		result, err := tx.ExecContext(ctx, `INSERT INTO desktop_arb_runs VALUES (?,?,?,?) ON CONFLICT(spec_id)
+			DO UPDATE SET revision=excluded.revision,status=excluded.status,payload=excluded.payload
+			WHERE revision=? AND status IN ('running','paused')`, run.RunID, revision, run.Status, raw, run.Revision)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrConflict
+		}
+		if run.Report == nil {
+			return nil
+		}
+		statement, err := tx.PrepareContext(ctx, "INSERT INTO desktop_arb_fills VALUES (?,?,?)")
+		if err != nil {
+			return err
+		}
+		defer statement.Close()
+		for i, fill := range fills {
+			encoded, err := json.Marshal(fill)
+			if err != nil {
+				return err
+			}
+			if _, err := statement.ExecContext(ctx, run.RunID, i, encoded); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		run.Revision++
+	}
+	return err
+}
+
+type ArbFillPage struct {
+	Items []engine.ArbFill `json:"items"`
+	Next  *int             `json:"nextCursor"`
+}
+
+func (s *Store) ArbFills(ctx context.Context, id string, offset, limit int) (ArbFillPage, error) {
+	if offset < 0 || limit < 1 || limit > 500 {
+		return ArbFillPage{}, errors.New("invalid fill page")
+	}
+	run, err := s.ArbRun(ctx, id)
+	if err != nil {
+		return ArbFillPage{}, err
+	}
+	if run.Report == nil {
+		return ArbFillPage{}, errors.New("fills are published with the completed report")
+	}
+	items, err := readLocalList[engine.ArbFill](ctx, s, "SELECT payload FROM desktop_arb_fills WHERE spec_id=? AND sequence>=? ORDER BY sequence LIMIT ?", id, offset, limit+1)
+	if err != nil {
+		return ArbFillPage{}, err
+	}
+	page := ArbFillPage{Items: items}
+	if len(items) > limit {
+		next := offset + limit
+		page.Next = &next
+		page.Items = items[:limit]
+	}
+	return page, nil
+}
+
+type ArbStressResult struct {
+	Scenario engine.ArbStress  `json:"scenario"`
+	Outcome  *engine.ArbReport `json:"outcome"`
+	Delta    *decimal.Decimal  `json:"netPnlDelta"`
+}
+
+func (s *Store) RunArbStress(ctx context.Context, id string, input engine.ArbStress) (ArbStressResult, error) {
+	input.Label = strings.TrimSpace(input.Label)
+	if input.Label == "" || len(input.Label) > 80 || input.Maker == nil && input.Taker == nil && input.Delay == nil && input.Fraction == nil && input.Size == nil {
+		return ArbStressResult{}, errors.New("stress requires a label and a changed assumption")
+	}
+	if input.Size != nil && (input.Size.Exponent() < -30 || input.Size.Exponent() > 30 || input.Size.Sign() <= 0 || input.Size.GreaterThan(decimal.NewFromInt(1000000))) {
+		return ArbStressResult{}, errors.New("invalid size multiplier")
+	}
+	spec, err := s.ArbSpec(ctx, id)
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	if spec.Stress != nil {
+		return ArbStressResult{}, errors.New("select the baseline experiment")
+	}
+	base, err := s.ArbRun(ctx, id)
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	if base.Report == nil {
+		return ArbStressResult{}, errors.New("finish the baseline before stress testing")
+	}
+	if spec.Implementation != engine.ArbImplementation() {
+		return ArbStressResult{}, errors.New("baseline engine implementation changed")
+	}
+	meta, events, err := s.ArbDataset(ctx, spec.DatasetID)
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	events, err = selectArbSample(meta, events, spec.Sample)
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	rules, err := s.boundRules(ctx, spec)
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	if input.Fraction != nil || input.Size != nil {
+		for _, leg := range spec.Legs {
+			ok := slices.ContainsFunc(events, func(e engine.MarketEvent) bool {
+				if e.Instrument != leg.Instrument || e.Quality != "ok" {
+					return false
+				}
+				if leg.PostOnly {
+					return e.Kind == "trade" && e.Payload.Quantity.Sign() > 0
+				}
+				if e.Kind == "book-delta" {
+					return e.Payload.Quantity.Sign() > 0
+				}
+				if e.Kind != "book-snapshot" {
+					return false
+				}
+				if leg.Side == "buy" {
+					return len(e.Payload.Asks) > 0
+				}
+				return len(e.Payload.Bids) > 0
+			})
+			if !ok {
+				return ArbStressResult{}, fmt.Errorf("stress requires recorded size for leg %s", leg.ID)
+			}
+		}
+	}
+	spec.ParentID, spec.Stress = &id, &input
+	if input.Maker != nil {
+		spec.Execution.Maker = *input.Maker
+	}
+	if input.Taker != nil {
+		spec.Execution.Taker = *input.Taker
+	}
+	if input.Delay != nil {
+		spec.Execution.OrderDelay = *input.Delay
+	}
+	if input.Fraction != nil {
+		spec.Execution.BookFraction = input.Fraction
+	}
+	if input.Size != nil {
+		for i := range spec.Legs {
+			spec.Legs[i].Quantity = spec.Legs[i].Quantity.Mul(*input.Size)
+		}
+	}
+	if _, err := engine.NewArbEngine(spec, rules, meta.Quality.HasDepth); err != nil {
+		return ArbStressResult{}, err
+	}
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		if err := liveAllowed(ctx, tx); err != nil {
+			return err
+		}
+		var err error
+		spec, err = putArbSpec(ctx, tx, spec)
+		return err
+	})
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	run, err := s.RunArb(ctx, spec.ID, ArbRunOptions{})
+	if err != nil {
+		return ArbStressResult{}, err
+	}
+	return ArbStressResult{input, run.Report, arbStressDelta(base.Report, run.Report)}, nil
+}
+
+func arbStressDelta(base, other *engine.ArbReport) *decimal.Decimal {
+	if base == nil || other == nil || base.Status != "completed" || other.Status != "completed" ||
+		base.Evidence.State == "invalid" || other.Evidence.State == "invalid" ||
+		!base.PnL.Reconciled || !other.PnL.Reconciled || base.PnL.Net == nil || other.PnL.Net == nil ||
+		base.PnL.Currency == nil || other.PnL.Currency == nil || *base.PnL.Currency != *other.PnL.Currency {
+		return nil
+	}
+	delta := other.PnL.Net.Sub(*base.PnL.Net)
+	return &delta
+}
+
+type ArbComparison struct {
+	Baseline  *engine.ArbReport `json:"baseline"`
+	Scenarios []ArbStressResult `json:"scenarios"`
+	Selected  *ArbStressResult  `json:"selectedScenario"`
+	Next      *int              `json:"nextCursor"`
+}
+
+func (s *Store) ArbComparison(ctx context.Context, id string, offset, limit int) (ArbComparison, error) {
+	if offset < 0 || limit < 1 || limit > 100 {
+		return ArbComparison{}, errors.New("invalid stress page")
+	}
+	spec, err := s.ArbSpec(ctx, id)
+	if err != nil {
+		return ArbComparison{}, err
+	}
+	baselineID := id
+	if spec.Stress != nil {
+		baselineID = *spec.ParentID
+	}
+	base, err := s.ArbRun(ctx, baselineID)
+	if err != nil {
+		return ArbComparison{}, err
+	}
+	if base.Report == nil {
+		return ArbComparison{}, errors.New("baseline report is unavailable")
+	}
+	out := ArbComparison{Baseline: base.Report, Scenarios: []ArbStressResult{}}
+	children, err := readLocalList[engine.ArbSpec](ctx, s, `SELECT s.payload FROM desktop_arb_specs s JOIN desktop_arb_runs r ON r.spec_id=s.id
+		WHERE s.parent_id=? AND r.status NOT IN ('running','paused') AND json_extract(s.payload,'$.stressScenario') IS NOT NULL
+		ORDER BY s.created_at DESC,s.id LIMIT ? OFFSET ?`, baselineID, limit+1, offset)
+	if err != nil {
+		return out, err
+	}
+	if len(children) > limit {
+		next := offset + limit
+		out.Next = &next
+		children = children[:limit]
+	}
+	appendOutcome := func(child engine.ArbSpec) (ArbStressResult, error) {
+		r, err := s.ArbRun(ctx, child.ID)
+		if err != nil {
+			return ArbStressResult{}, err
+		}
+		return ArbStressResult{*child.Stress, r.Report, arbStressDelta(base.Report, r.Report)}, nil
+	}
+	for _, child := range children {
+		outcome, err := appendOutcome(child)
+		if err != nil {
+			return out, err
+		}
+		out.Scenarios = append(out.Scenarios, outcome)
+	}
+	if spec.Stress != nil {
+		selected, err := appendOutcome(spec)
+		if err != nil {
+			return out, err
+		}
+		out.Selected = &selected
+	}
+	return out, nil
+}

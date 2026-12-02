@@ -1,0 +1,22 @@
+node_modules/
+.next/
+.next-*/
+dist/
+coverage/
+.newbeing/
+playwright-report/
+test-results/
+.env
+.env.local
+*.log
+*.tsbuildinfo
+next-env.d.ts
+.alma-snapshots
+
+# Local development evidence: screenshots and probe scripts are working
+# artefacts, not source. 119 files / 15.1 MB had accumulated in the index while
+# the whole repository pack is only 185 KB.
+shots/
+*.tmp
+# Commit-message scratch files
+.msg*.txt
