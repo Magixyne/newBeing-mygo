@@ -22,7 +22,8 @@ import (
 var arbitrageSchema string
 
 type Store struct {
-	db *sql.DB
+	db           *sql.DB
+	alphaCatalog alphaCatalog
 }
 
 func Open(dir string) (*Store, error) {
@@ -76,7 +77,7 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db}, nil
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

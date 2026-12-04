@@ -145,6 +145,12 @@ func (s *Store) ArbSpecs(ctx context.Context) ([]engine.ArbSpec, error) {
 	return readLocalList[engine.ArbSpec](ctx, s, "SELECT payload FROM desktop_arb_specs ORDER BY created_at DESC LIMIT 100")
 }
 
+func (s *Store) ArbBaselines(ctx context.Context) ([]engine.ArbSpec, error) {
+	return readLocalList[engine.ArbSpec](ctx, s, `SELECT payload FROM desktop_arb_specs
+		WHERE json_extract(CAST(payload AS TEXT),'$.stressScenario') IS NULL
+		ORDER BY created_at DESC,id LIMIT 100`)
+}
+
 func selectArbSample(meta model.ArbDataset, events []engine.MarketEvent, sample *engine.Sample) ([]engine.MarketEvent, error) {
 	if sample == nil || sample.StartAt < meta.StartAt || sample.EndAt > meta.EndAt || sample.EndAt <= sample.StartAt {
 		return nil, errors.New("sample must be an increasing interval inside the recorded dataset")
@@ -211,8 +217,36 @@ func readArbRun(ctx context.Context, q queryer, id string) (model.ArbRun, error)
 	return r, nil
 }
 
-func (s *Store) ArbRuns(ctx context.Context) ([]model.ArbRun, error) {
-	return readLocalList[model.ArbRun](ctx, s, "SELECT payload FROM desktop_arb_runs ORDER BY rowid DESC LIMIT 100")
+func (s *Store) ArbRuns(ctx context.Context, limit int) ([]model.ArbRunSummary, error) {
+	if limit < 1 || limit > 100 {
+		return nil, errors.New("invalid run list limit")
+	}
+	if err := s.LiveAllowed(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT spec_id,status,
+		coalesce(json_extract(CAST(payload AS TEXT),'$.eventCursor'),''),
+		json_extract(CAST(payload AS TEXT),'$.report.outcomeId')
+		FROM desktop_arb_runs ORDER BY rowid DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]model.ArbRunSummary, 0, limit)
+	for rows.Next() {
+		var r model.ArbRunSummary
+		if err := rows.Scan(&r.RunID, &r.Status, &r.EventCursor, &r.OutcomeID); err != nil {
+			return nil, err
+		}
+		items = append(items, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.LiveAllowed(ctx); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (s *Store) RunArb(ctx context.Context, id string, options model.ArbRunOptions) (model.ArbRun, error) {
@@ -382,11 +416,17 @@ func (s *Store) ArbFills(ctx context.Context, id string, offset, limit int) (mod
 	if offset < 0 || limit < 1 || limit > 500 {
 		return model.ArbFillPage{}, errors.New("invalid fill page")
 	}
-	run, err := s.ArbRun(ctx, id)
-	if err != nil {
+	if err := s.LiveAllowed(ctx); err != nil {
 		return model.ArbFillPage{}, err
 	}
-	if run.Report == nil {
+	var status string
+	if err := s.db.QueryRowContext(ctx, "SELECT status FROM desktop_arb_runs WHERE spec_id=?", id).Scan(&status); err != nil {
+		return model.ArbFillPage{}, err
+	}
+	if status == "running" || status == "paused" {
+		if err := s.LiveAllowed(ctx); err != nil {
+			return model.ArbFillPage{}, err
+		}
 		return model.ArbFillPage{}, errors.New("fills are published with the completed report")
 	}
 	items, err := readLocalList[engine.ArbFill](ctx, s, "SELECT payload FROM desktop_arb_fills WHERE spec_id=? AND sequence>=? ORDER BY sequence LIMIT ?", id, offset, limit+1)

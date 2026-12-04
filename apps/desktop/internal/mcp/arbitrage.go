@@ -208,19 +208,11 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 		func(ctx context.Context, in struct {
 			Limit int `json:"limit,omitempty"`
 		}) (record, error) {
-			items, err := s.DB.ArbRuns(ctx)
+			items, err := s.DB.ArbRuns(ctx, pageLimit(in.Limit))
 			if err != nil {
 				return nil, err
 			}
-			out := []record{}
-			for _, r := range items[:min(len(items), pageLimit(in.Limit))] {
-				row := record{"runId": r.RunID, "status": r.Status, "eventCursor": r.EventCursor}
-				if r.Report != nil {
-					row["outcomeId"] = r.Report.OutcomeID
-				}
-				out = append(out, row)
-			}
-			return record{"runs": out}, nil
+			return record{"runs": items}, nil
 		})
 	addJSON(server, "run_arbitrage_stress", "Replay changed costs, latency, recorded depth or order size against a finished baseline. Pass spec_id and scenario.", false, false,
 		func(ctx context.Context, in json.RawMessage) (record, error) {

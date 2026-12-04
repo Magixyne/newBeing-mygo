@@ -45,6 +45,13 @@ type ArbRun struct {
 	Revision    int               `json:"-"`
 }
 
+type ArbRunSummary struct {
+	RunID       string  `json:"runId"`
+	Status      string  `json:"status"`
+	EventCursor string  `json:"eventCursor"`
+	OutcomeID   *string `json:"outcomeId,omitempty"`
+}
+
 type ArbFillPage struct {
 	Items []engine.ArbFill `json:"items"`
 	Next  *int             `json:"nextCursor"`

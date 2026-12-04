@@ -220,7 +220,7 @@ func (s Service) ArbitrageLab(ctx context.Context) (model.ArbitrageLabView, erro
 	if err != nil {
 		return model.ArbitrageLabView{}, err
 	}
-	specs, err := s.DB.ArbSpecs(ctx)
+	specs, err := s.DB.ArbBaselines(ctx)
 	return model.ArbitrageLabView{Datasets: datasets, Specs: specs}, err
 }
 

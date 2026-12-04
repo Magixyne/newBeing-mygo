@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
 	"github.com/SwufeFox/newBeing/desktop/internal/model"
@@ -34,9 +35,12 @@ type opportunityView struct {
 	run                       *model.ArbRun
 	fills                     model.ArbFillPage
 	comparison                *model.ArbComparison
+	stressOffset              int
 	fillOffset                int
 	fillTable                 ui.ListState
 }
+
+const arbStressPageSize = 20
 
 func (a *desktop) refreshArbitrage() {
 	a.work("Loading local evidence…", func(ctx context.Context) (commit, error) {
@@ -207,33 +211,38 @@ func (a *desktop) runArbitrage(resume, checkpoint bool) {
 		if err != nil {
 			return nil, err
 		}
-		return a.readRun(ctx, out, 0)
+		return a.readRun(ctx, out, 0, true)
 	})
 }
 func (a *desktop) inspectArbitrage() {
-	id := a.opportunities.specID
+	a.openArbRun(a.opportunities.specID, true)
+}
+
+func (a *desktop) openArbRun(id string, baseline bool) {
 	a.work("Loading run evidence…", func(ctx context.Context) (commit, error) {
 		r, err := api.ArbRun.Call(ctx, a.runtime, api.ID{ID: id})
-		if errors.Is(err, api.ErrNotFound) {
-			return func() { a.opportunities.run = nil }, nil
+		if baseline && errors.Is(err, api.ErrNotFound) {
+			return func() {
+				v := &a.opportunities
+				v.run, v.comparison = nil, nil
+			}, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		return a.readRun(ctx, r, 0)
+		return a.readRun(ctx, r, 0, baseline)
 	})
 }
-func (a *desktop) readRun(ctx context.Context, r model.ArbRun, offset int) (commit, error) {
+func (a *desktop) readRun(ctx context.Context, r model.ArbRun, offset int, loadComparison bool) (commit, error) {
 	p := model.ArbFillPage{}
 	var comparison *model.ArbComparison
 	var err error
 	if r.Report != nil {
 		p, err = api.ArbFills.Call(ctx, a.runtime, api.Page{ID: r.RunID, Offset: offset, Limit: 100})
-		if offset == 0 && err == nil {
-			comp, err := api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: r.Report.SpecID, Limit: 20})
-			if err == nil {
-				comparison = &comp
-			}
+		if err == nil && loadComparison {
+			var comp model.ArbComparison
+			comp, err = api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: r.Report.SpecID, Limit: arbStressPageSize})
+			comparison = &comp
 		}
 	}
 	return func() {
@@ -242,13 +251,15 @@ func (a *desktop) readRun(ctx context.Context, r model.ArbRun, offset int) (comm
 		a.compactPane = 0
 		if offset == 0 {
 			v.fillTable = ui.ListState{}
-			v.comparison = comparison
+		}
+		if loadComparison {
+			v.comparison, v.stressOffset = comparison, 0
 		}
 	}, err
 }
 func (a *desktop) loadFillPage(offset int) {
 	run := *a.opportunities.run
-	a.work("Loading recorded fills…", func(ctx context.Context) (commit, error) { return a.readRun(ctx, run, offset) })
+	a.work("Loading recorded fills…", func(ctx context.Context) (commit, error) { return a.readRun(ctx, run, offset, false) })
 }
 func (a *desktop) stressArbitrage() {
 	stress, err := a.opportunities.stressScenario()
@@ -258,12 +269,24 @@ func (a *desktop) stressArbitrage() {
 	}
 	id := a.opportunities.specID
 	a.workFor("Running paired stress scenario…", 2*time.Minute, func(ctx context.Context) (commit, error) {
-		out, err := api.StressArbitrage.Call(ctx, a.runtime, api.ArbStressRequest{ID: id, Scenario: stress})
+		_, err := api.StressArbitrage.Call(ctx, a.runtime, api.ArbStressRequest{ID: id, Scenario: stress})
 		if err != nil {
 			return nil, err
 		}
-		comp, err := api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: out.Outcome.SpecID, Limit: 20})
-		return func() { a.opportunities.comparison = &comp }, err
+		comp, err := api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: id, Limit: arbStressPageSize})
+		return func() {
+			a.opportunities.comparison, a.opportunities.stressOffset = &comp, 0
+		}, err
+	})
+}
+
+func (a *desktop) loadArbStressPage(offset int) {
+	id := a.opportunities.specID
+	a.work("Loading paired stress results…", func(ctx context.Context) (commit, error) {
+		comp, err := api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: id, Offset: offset, Limit: arbStressPageSize})
+		return func() {
+			a.opportunities.comparison, a.opportunities.stressOffset = &comp, offset
+		}, err
 	})
 }
 
@@ -334,6 +357,15 @@ func (a *desktop) renderArbRun(c *ui.Context, fill bool) {
 		ui.Text(c, "Checkpoint saved at "+run.EventCursor).Wrap()
 		return
 	}
+	if run.RunID != v.specID && v.comparison != nil {
+		for _, entry := range v.comparison.Scenarios {
+			if entry.Outcome != nil && entry.Outcome.SpecID == run.RunID {
+				ui.Text(c, arbStressLabel(c, entry)).Bold().Wrap()
+				break
+			}
+		}
+		button(c, "Open baseline", false, a.busy, func() { a.openArbRun(v.specID, false) })
+	}
 	pnl := "Unavailable"
 	if r.PnL.Net != nil && r.PnL.Currency != nil {
 		pnl = r.PnL.Net.String() + " " + *r.PnL.Currency
@@ -384,16 +416,8 @@ func (a *desktop) renderArbRun(c *ui.Context, fill bool) {
 			}
 		})
 	})
-	if v.comparison != nil && len(v.comparison.Scenarios) > 0 {
-		ui.Scroll(c).MaxHeight(105).Label(tr(c, "Paired stress results")).Children(func() {
-			for _, entry := range v.comparison.Scenarios {
-				delta := "Unavailable"
-				if entry.Delta != nil {
-					delta = entry.Delta.String()
-				}
-				ui.Text(c, "Stress · "+entry.Scenario.Label+" · Δ "+delta).Wrap()
-			}
-		})
+	if run.RunID == v.specID && v.comparison != nil {
+		a.arbStressResults(c)
 	}
 	columns := []ui.TableColumn{{Title: "Instrument", Width: 150, Frozen: true}, {Title: "Side", Width: 55}, {Title: "Quantity", Width: 75, Align: ui.End}, {Title: "Price", Width: 90, Align: ui.End}, {Title: "Fee", Width: 72, Align: ui.End}, {Title: "Recorded event", Width: 220}}
 	table := ui.Table(c, &v.fillTable, columns, len(v.fills.Items), func(row, col int) {
@@ -416,6 +440,56 @@ func (a *desktop) renderArbRun(c *ui.Context, fill bool) {
 	})
 }
 
+func arbExperimentLabel(id, label string) string {
+	label, _, _ = strings.Cut(strings.TrimSpace(label), "\n")
+	if len(label) > 48 {
+		end := 48
+		for !utf8.RuneStart(label[end]) {
+			end--
+		}
+		label = label[:end] + "…"
+	}
+	hash := strings.TrimPrefix(id, "sha256:")
+	return label + " · " + hash[:min(12, len(hash))]
+}
+
+func arbStressLabel(c *ui.Context, entry model.ArbStressResult) string {
+	label := arbExperimentLabel(entry.Outcome.SpecID, entry.Scenario.Label)
+	delta := tr(c, "Unavailable")
+	if entry.Delta != nil {
+		delta = entry.Delta.String()
+	}
+	return label + " · Δ " + delta
+}
+
+func (a *desktop) arbStressResults(c *ui.Context) {
+	v := &a.opportunities
+	comparison := v.comparison
+	labels := []string{tr(c, "Choose a stress result")}
+	ids := []string{""}
+	for _, entry := range comparison.Scenarios {
+		if entry.Outcome != nil {
+			labels = append(labels, arbStressLabel(c, entry))
+			ids = append(ids, entry.Outcome.SpecID)
+		}
+	}
+	if len(ids) > 1 {
+		selected := labels[0]
+		ui.Select(c, &selected, labels).Label(tr(c, "Paired stress results")).Disabled(a.busy)
+		if i := slices.Index(labels, selected); i > 0 {
+			a.openArbRun(ids[i], false)
+		}
+	}
+	if v.stressOffset > 0 || comparison.Next != nil {
+		ui.Row(c).Gap(6).Children(func() {
+			button(c, "Previous stress results", false, a.busy || v.stressOffset == 0, func() { a.loadArbStressPage(v.stressOffset - arbStressPageSize) })
+			if comparison.Next != nil {
+				button(c, "Next stress results", false, a.busy, func() { a.loadArbStressPage(*comparison.Next) })
+			}
+		})
+	}
+}
+
 func (a *desktop) eventInspector(c *ui.Context) {
 	v := &a.opportunities
 	if v.mode == "Experiment" {
@@ -424,17 +498,22 @@ func (a *desktop) eventInspector(c *ui.Context) {
 		return
 	}
 	if v.mode == "Runs" {
-		ui.Text(c, tr(c, "Saved experiments")).FontSize(16).Bold()
-		for _, spec := range v.specs {
-			hash := strings.TrimPrefix(spec.ID, "sha256:")
-			label := spec.Hypothesis + " · " + hash[:min(7, len(hash))]
-			if spec.Stress != nil {
-				label = spec.Stress.Label + " · " + hash[:min(7, len(hash))]
+		ui.Text(c, tr(c, "Baseline experiments")).FontSize(16).Bold().Role(ui.RoleHeading)
+		if len(v.specs) > 0 {
+			labels := make([]string, len(v.specs))
+			var selected string
+			for i, spec := range v.specs {
+				labels[i] = arbExperimentLabel(spec.ID, spec.Hypothesis)
+				if spec.ID == v.specID {
+					selected = labels[i]
+				}
 			}
-			button(c, label, spec.ID == v.specID, a.busy, func() {
-				v.specID, v.run, v.comparison = spec.ID, nil, nil
+			before := selected
+			ui.Select(c, &selected, labels).Label(tr(c, "Baseline experiment")).Disabled(a.busy)
+			if i := slices.Index(labels, selected); i >= 0 && selected != before {
+				v.specID, v.run, v.comparison = v.specs[i].ID, nil, nil
 				a.inspectArbitrage()
-			})
+			}
 		}
 		disabled := a.busy || v.specID == ""
 		if v.run == nil {
@@ -443,8 +522,22 @@ func (a *desktop) eventInspector(c *ui.Context) {
 		} else if v.run.Status == "paused" || v.run.Status == "running" {
 			button(c, "Resume checkpoint", true, disabled, func() { a.runArbitrage(true, false) })
 		}
-		button(c, "Inspect saved run", false, disabled, a.inspectArbitrage)
-		if v.run != nil && v.run.Report != nil {
+		button(c, "Inspect saved run", false, disabled, func() {
+			if v.run != nil && v.run.RunID != v.specID {
+				a.openArbRun(v.run.RunID, false)
+			} else {
+				a.inspectArbitrage()
+			}
+		})
+		button(c, "Refresh experiments", false, a.busy, a.refreshArbitrage)
+		button(c, "Copy experiment ID", false, disabled, func() {
+			id := v.specID
+			if v.run != nil {
+				id = v.run.RunID
+			}
+			c.WriteClipboardThen(id, func(err error) { a.feedback("Copied experiment ID", err) })
+		})
+		if v.run != nil && v.run.RunID == v.specID && v.run.Report != nil {
 			a.stressInputs(c)
 		}
 		return

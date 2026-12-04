@@ -185,6 +185,9 @@ func TestAlphaPersistenceAndReplayBarrier(t *testing.T) {
 	if _, err := s.AlphaDatasets(ctx); err == nil {
 		t.Fatal("dataset discovery exposed a tampered dataset")
 	}
+	if _, err := s.SaveAlphaDataset(ctx, frozen); err == nil {
+		t.Fatal("dataset retry accepted a tampered artifact")
+	}
 	if _, err := s.SaveAlphaRun(ctx, run); err == nil {
 		t.Fatal("run attached to a tampered dataset")
 	}

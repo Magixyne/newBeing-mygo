@@ -1,7 +1,10 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
@@ -57,6 +60,16 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil || paused.Status != "paused" || paused.EventCursor != "perp-book" || paused.PrefixHash == "" {
 		t.Fatalf("pause: %v %+v", err, paused)
 	}
+	items, err := db.ArbRuns(ctx, 1)
+	if err != nil || len(items) != 1 || items[0].RunID != spec.ID || items[0].Status != "paused" || items[0].EventCursor != paused.EventCursor || items[0].OutcomeID != nil {
+		t.Fatalf("checkpoint discovery: %+v, %v", items, err)
+	}
+	if _, err := db.ArbFills(ctx, spec.ID, 0, 1); err == nil || err.Error() != "fills are published with the completed report" {
+		t.Fatalf("checkpoint fill visibility: %v", err)
+	}
+	if _, err := db.ArbFills(ctx, "missing", 0, 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing fill run: %v", err)
+	}
 	restore, err := db.RunArb(ctx, spec.ID, model.ArbRunOptions{Resume: true})
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +90,15 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil || stress.Delta == nil || !stress.Delta.Equal(d("-2.5")) {
 		t.Fatalf("stress: %v %+v", err, stress)
 	}
+	items, err = db.ArbRuns(ctx, 1)
+	if err != nil || len(items) != 1 || items[0].RunID != stress.Outcome.SpecID || items[0].Status != stress.Outcome.Status ||
+		items[0].OutcomeID == nil || *items[0].OutcomeID != stress.Outcome.OutcomeID {
+		t.Fatalf("latest completed run: %+v, %v", items, err)
+	}
+	baselines, err := db.ArbBaselines(ctx)
+	if err != nil || len(baselines) != 1 || baselines[0].ID != spec.ID {
+		t.Fatalf("baseline discovery included a stress scenario: %+v, %v", baselines, err)
+	}
 	comp, err := db.ArbComparison(ctx, stress.Outcome.SpecID, 0, 2)
 	if err != nil || comp.Selected == nil || len(comp.Scenarios) != 1 {
 		t.Fatalf("comparison: %v %+v", err, comp)
@@ -95,10 +117,15 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 		t.Fatalf("slippage must affect both settlement and the cost report: %v %+v", err, out.Report)
 	}
 	draft.Execution.Slippage = decimal.Zero
+	draft.ParentID = &spec.ID
 	draft.Terminal = "close-at-last-event"
 	closeSpec, err := db.FreezeArb(ctx, draft)
 	if err != nil {
 		t.Fatal(err)
+	}
+	baselines, err = db.ArbBaselines(ctx)
+	if err != nil || len(baselines) != 3 || !slices.ContainsFunc(baselines, func(base engine.ArbSpec) bool { return base.ID == closeSpec.ID }) {
+		t.Fatalf("derived baseline missing from discovery: %+v, %v", baselines, err)
 	}
 	out, err = db.RunArb(ctx, closeSpec.ID, model.ArbRunOptions{})
 	if err != nil || out.Report.PnL.Net == nil || !out.Report.PnL.Net.Equal(d("-2")) {

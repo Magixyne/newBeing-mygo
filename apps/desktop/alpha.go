@@ -169,6 +169,10 @@ func (a *desktop) runAlpha() {
 		a.setError(err)
 		return
 	}
+	a.simulateAlpha(in)
+}
+
+func (a *desktop) simulateAlpha(in engine.AlphaInput) {
 	a.workFor("Simulating alpha at recorded opens…", 2*time.Minute, func(ctx context.Context) (commit, error) {
 		review, err := api.RunAlpha.Call(ctx, a.runtime, in)
 		return func() {
@@ -339,6 +343,7 @@ func (a *desktop) alphaResult(c *ui.Context, review model.AlphaReview) {
 			ui.Text(c, fmt.Sprintf("%d   %s %s   %s %.2f%%", y.Year, tr(c, "Sharpe"), alphaNumber(c, y.Metrics.Sharpe), tr(c, "Annual return"), 100*y.Metrics.Returns)).Wrap()
 		}
 	}
+	button(c, "Rerun saved alpha", true, disabled, func() { a.simulateAlpha(run.Input) })
 	ui.Row(c).Gap(8).Children(func() {
 		button(c, "Copy run ID", false, disabled, func() {
 			c.WriteClipboardThen(run.ID, func(err error) { a.feedback("AlphaLab run ID copied", err) })

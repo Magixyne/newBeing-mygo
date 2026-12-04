@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
 	"github.com/SwufeFox/newBeing/desktop/internal/model"
@@ -89,10 +90,15 @@ func (s *Store) SaveAlphaDataset(ctx context.Context, data engine.AlphaDataset) 
 		if err := liveAllowed(ctx, tx); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO desktop_alpha_datasets VALUES (?,?) ON CONFLICT(id) DO NOTHING", id, payload); err != nil {
+		result, err := tx.ExecContext(ctx, "INSERT INTO desktop_alpha_datasets VALUES (?,?) ON CONFLICT(id) DO NOTHING", id, payload)
+		if err != nil {
 			return err
 		}
-		_, err := alphaDatasetPayload(ctx, tx, id)
+		inserted, err := result.RowsAffected()
+		if err != nil || inserted != 0 {
+			return err
+		}
+		_, err = alphaDatasetPayload(ctx, tx, id)
 		return err
 	})
 	if err != nil {
@@ -125,26 +131,14 @@ func (s *Store) AlphaDatasets(ctx context.Context) ([]model.AlphaDatasetSummary,
 	summaries := []model.AlphaDatasetSummary{}
 	for rows.Next() {
 		var id string
-		var payload []byte
+		var payload sql.RawBytes
 		if err := rows.Scan(&id, &payload); err != nil {
 			return nil, err
 		}
-		if datasetID(payload) != id {
-			return nil, errors.New("frozen alpha dataset failed digest verification")
-		}
-		var header struct {
-			model.AlphaDatasetSummary
-			Dates []struct{ Date string } `json:"sessions"`
-		}
-		if err := json.Unmarshal(payload, &header); err != nil {
+		summary, err := s.alphaCatalog.summary(id, payload)
+		if err != nil {
 			return nil, err
 		}
-		if len(header.Dates) == 0 {
-			return nil, errors.New("frozen alpha dataset has no sessions")
-		}
-		summary := header.AlphaDatasetSummary
-		summary.ID, summary.Sessions = id, len(header.Dates)
-		summary.StartDate, summary.EndDate = header.Dates[0].Date, header.Dates[len(header.Dates)-1].Date
 		summaries = append(summaries, summary)
 	}
 	if err := rows.Err(); err != nil {
@@ -154,6 +148,46 @@ func (s *Store) AlphaDatasets(ctx context.Context) ([]model.AlphaDatasetSummary,
 		return nil, err
 	}
 	return summaries, nil
+}
+
+type alphaCatalog struct {
+	mu        sync.Mutex
+	summaries map[string]model.AlphaDatasetSummary
+}
+
+func (c *alphaCatalog) summary(id string, payload []byte) (model.AlphaDatasetSummary, error) {
+	// The cache saves JSON decoding. Rehash each row before returning its metadata.
+	if datasetID(payload) != id {
+		return model.AlphaDatasetSummary{}, errors.New("frozen alpha dataset failed digest verification")
+	}
+	c.mu.Lock()
+	summary, found := c.summaries[id]
+	c.mu.Unlock()
+	if found {
+		return summary, nil
+	}
+	var header struct {
+		model.AlphaDatasetSummary
+		Dates []struct{ Date string } `json:"sessions"`
+	}
+	if err := json.Unmarshal(payload, &header); err != nil {
+		return model.AlphaDatasetSummary{}, err
+	}
+	if len(header.Dates) == 0 {
+		return model.AlphaDatasetSummary{}, errors.New("frozen alpha dataset has no sessions")
+	}
+	summary = header.AlphaDatasetSummary
+	summary.ID, summary.Sessions = id, len(header.Dates)
+	summary.StartDate, summary.EndDate = header.Dates[0].Date, header.Dates[len(header.Dates)-1].Date
+	c.mu.Lock()
+	if len(c.summaries) < 128 {
+		if c.summaries == nil {
+			c.summaries = make(map[string]model.AlphaDatasetSummary)
+		}
+		c.summaries[id] = summary
+	}
+	c.mu.Unlock()
+	return summary, nil
 }
 
 func decodeAlphaRun(id, dataset string, payload []byte) (engine.AlphaRun, error) {
