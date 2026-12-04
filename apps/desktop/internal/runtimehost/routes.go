@@ -10,14 +10,6 @@ import (
 	"github.com/SwufeFox/newBeing/desktop/internal/workstation"
 )
 
-func Control(s workstation.Service) http.Handler {
-	mux := http.NewServeMux()
-	bindWorkspace(mux, s)
-	bindBacktest(mux, s)
-	bindExperiments(mux, s)
-	return mux
-}
-
 func bindWorkspace(mux *http.ServeMux, s workstation.Service) {
 	bindView(mux, api.Workspace, s.Workspace)
 	bindView(mux, api.Activity, s.DB.Activity)
@@ -52,9 +44,13 @@ func bindWorkspace(mux *http.ServeMux, s workstation.Service) {
 		return s.PrepareOrder(ctx, in.Market, in.Side, in.Quantity, in.Protection)
 	})
 	bindID(mux, api.ConfirmSpot, s.ConfirmOrder)
+	bindID(mux, api.ConfirmSpotReceipt, s.ConfirmOrderReceipt)
 	api.Bind(mux, api.DismissSpot, func(ctx context.Context, in api.ID) (api.Empty, error) {
 		return api.Empty{}, s.DB.DismissPreview(ctx, in.ID)
 	})
+}
+
+func bindReplayAndDrafts(mux *http.ServeMux, s workstation.Service) {
 	api.Bind(mux, api.BeginReplay, func(ctx context.Context, in api.ReplayStart) (engine.Replay, error) {
 		return s.BeginReplay(ctx, in.Market, in.Cutoff)
 	})

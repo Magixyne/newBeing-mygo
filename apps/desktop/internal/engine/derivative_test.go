@@ -35,3 +35,51 @@ func TestIsolatedContractLossAndNativePriceProtection(t *testing.T) {
 		t.Fatal("stale quote was accepted")
 	}
 }
+
+func TestContractMultipleMatchesExactDecimalRemainder(t *testing.T) {
+	terms := []string{
+		"0.0000000000000000000000000000000000001", "0.0000000000000000001", "0.0003", "0.005",
+		"0.100000000000000000000000", "0.3", "1", "3", "1e19", "1e30", "9.223372036854775807",
+		"9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616",
+		"12345678901234567890123456789012345678.9",
+	}
+	values := make([]decimal.Decimal, len(terms))
+	for at, term := range terms {
+		values[at] = decimal.RequireFromString(term)
+	}
+	for v, value := range values {
+		for s, step := range values {
+			want := value.Mod(step).IsZero()
+			if got := contractMultiple(value, step); got != want {
+				t.Errorf("multiple of %s at %s: got %t, want %t", terms[s], terms[v], got, want)
+			}
+		}
+	}
+}
+
+func TestPaperDerivativeFirstEntryPreservesRoundingAndPositions(t *testing.T) {
+	now := time.UnixMilli(1796000000000)
+	i := paperInstrument("option", now)
+	i.Tick = decimal.New(1, -35)
+	held := i
+	held.ID = "unrelated"
+	a := ContractAccount{Venue: i.Venue, Settle: i.Settle, Available: decimal.NewFromInt(100),
+		Positions: []ContractPosition{{Instrument: held, Side: "long", Quantity: decimal.NewFromInt(1)}}}
+	o := ContractOrder{ID: "first", InstrumentID: i.ID, Action: "open", Side: "long", Quantity: i.MinQty.Mul(decimal.NewFromInt(13)), Leverage: 1}
+	for _, price := range []decimal.Decimal{decimal.New(113, -2), decimal.New(499, -35), decimal.New(500, -35), decimal.New(501, -35)} {
+		o.Limit = price
+		q := ContractQuote{ID: i.ID, Bid: price, Ask: price, Timestamp: now.UnixMilli()}
+		next, fill, err := ExecuteContract(a, i, q, o, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := price.Mul(o.Quantity).DivRound(o.Quantity, 32)
+		if len(next.Positions) != 2 || !next.Positions[1].Entry.Equal(entry) || !fill.Price.Equal(price) {
+			t.Fatalf("unexpected first entry at %s: %+v, %+v", price, next.Positions, fill)
+		}
+		next.Positions[0].Instrument.ID = i.ID
+		if a.Positions[0].Instrument.ID != held.ID {
+			t.Fatal("first entry modified the input position list")
+		}
+	}
+}

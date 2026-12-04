@@ -73,6 +73,17 @@ func Open(dir string) (*Store, error) {
 		);
 		CREATE TABLE IF NOT EXISTS desktop_previews (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, payload BLOB NOT NULL);
 		CREATE TABLE IF NOT EXISTS desktop_shared_spot (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
+		CREATE TABLE IF NOT EXISTS desktop_spot_journal (
+			sequence INTEGER PRIMARY KEY,
+			account_id TEXT NOT NULL REFERENCES desktop_shared_spot(id),
+			payload BLOB NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS desktop_spot_journal_account ON desktop_spot_journal(account_id);
+		CREATE TRIGGER IF NOT EXISTS desktop_spot_no_legacy_write
+		BEFORE UPDATE OF payload ON desktop_shared_spot
+		WHEN (json_type(NEW.payload,'$.orders') IS NOT 'null' OR json_type(NEW.payload,'$.ledger') IS NOT 'null')
+			AND EXISTS (SELECT 1 FROM desktop_spot_journal WHERE account_id=OLD.id)
+		BEGIN SELECT RAISE(ABORT, 'this Paper account requires a journal-aware runtime'); END;
 	` + arbitrageSchema + alphaSchema); err != nil {
 		db.Close()
 		return nil, err

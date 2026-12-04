@@ -24,7 +24,7 @@ import (
 )
 
 const usage = `Usage
-  newbeing-runtime serve [--listen 127.0.0.1:0] [--parent] [--research-workers N]
+  newbeing-runtime serve [--listen 127.0.0.1:0] [--parent] [--execution-only | --research-workers N]
   newbeing-runtime mcp [--research-workers N]
   newbeing-runtime tools [--json] [alpha|arbitrage]
   newbeing-runtime call TOOL [JSON_FILE|-]
@@ -33,6 +33,8 @@ const usage = `Usage
 serve starts the local HTTP runtime and writes its address as JSON. The default
 listen address uses an available loopback port. Set NEWBEING_RUNTIME_TOKEN for
 bearer authentication. With --parent, closing stdin shuts down the runtime.
+With --execution-only, serve exposes market and Paper commands on /v1/ and
+omits Replay mutations, draft commands, research and MCP.
 mcp serves the same tools over stdio.
 tools lists tool names, descriptions and input schemas. With --json it emits
 an array of MCP tool definitions. Use a group to filter the list.
@@ -78,11 +80,12 @@ func run(ctx context.Context, args []string) error {
 	if workers == "" {
 		workers = "1"
 	}
-	var parent, toolsJSON bool
+	var parent, toolsJSON, executionOnly bool
 	switch command {
 	case "serve":
 		flags.StringVar(&address, "listen", address, "numeric loopback address and port")
 		flags.BoolVar(&parent, "parent", false, "shut down when stdin closes")
+		flags.BoolVar(&executionOnly, "execution-only", false, "serve market and Paper commands without research, Replay commands or MCP")
 	case "tools":
 		flags.BoolVar(&toolsJSON, "json", false, "write MCP tool definitions as JSON")
 	case "mcp", "call", "import":
@@ -159,9 +162,13 @@ func run(ctx context.Context, args []string) error {
 
 	var service workstation.Service
 	if remote == nil {
-		workerCount, err := strconv.Atoi(workers)
-		if err != nil || workerCount < 1 || workerCount > 8 {
-			return errors.New("research worker count must be an integer from 1 to 8")
+		var research *workstation.ResearchGate
+		if !executionOnly {
+			workerCount, err := strconv.Atoi(workers)
+			if err != nil || workerCount < 1 || workerCount > 8 {
+				return errors.New("research worker count must be an integer from 1 to 8")
+			}
+			research = workstation.NewResearchGate(workerCount)
 		}
 		dir, err := dataDir()
 		if err != nil {
@@ -172,7 +179,7 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer db.Close()
-		service = workstation.Service{DB: db, Feed: market.New(), Research: workstation.NewResearchGate(workerCount)}
+		service = workstation.Service{DB: db, Feed: market.New(), Research: research}
 	}
 
 	switch command {
@@ -180,6 +187,9 @@ func run(ctx context.Context, args []string) error {
 		var input io.Reader
 		if parent {
 			input = os.Stdin
+		}
+		if executionOnly {
+			return runtimehost.ServeExecution(ctx, service, address, token, input, os.Stdout)
 		}
 		return runtimehost.Serve(ctx, service, address, token, input, os.Stdout)
 	case "mcp":

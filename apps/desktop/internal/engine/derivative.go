@@ -2,6 +2,8 @@ package engine
 
 import (
 	"errors"
+	"math"
+	"math/bits"
 	"slices"
 	"time"
 
@@ -101,26 +103,64 @@ func (i Instrument) validate(o ContractOrder, now time.Time) error {
 	default:
 		return errors.New("unsupported derivatives product")
 	}
-	if i.QuantityStep.Sign() <= 0 || i.MinQty.Sign() <= 0 || o.Quantity.LessThan(i.MinQty) || !o.Quantity.Mod(i.QuantityStep).IsZero() {
+	if i.QuantityStep.Sign() <= 0 || i.MinQty.Sign() <= 0 || o.Quantity.LessThan(i.MinQty) || !contractMultiple(o.Quantity, i.QuantityStep) {
 		return errors.New("quantity violates native contract constraints")
 	}
 	tick := i.Tick
 	if tick.Sign() <= 0 {
 		return errors.New("invalid native price tick")
 	}
-	var threshold *decimal.Decimal
-	for _, step := range i.TickSteps {
+	threshold := -1
+	for at, step := range i.TickSteps {
 		if step.Size.Sign() <= 0 || step.Above.Sign() < 0 {
 			return errors.New("invalid native price tick step")
 		}
-		if o.Limit.GreaterThan(step.Above) && (threshold == nil || step.Above.GreaterThan(*threshold)) {
-			tick, threshold = step.Size, &step.Above
+		if o.Limit.GreaterThan(step.Above) && (threshold < 0 || step.Above.GreaterThan(i.TickSteps[threshold].Above)) {
+			tick, threshold = step.Size, at
 		}
 	}
-	if !o.Limit.Mod(tick).IsZero() {
+	if !contractMultiple(o.Limit, tick) {
 		return errors.New("price protection violates the native price tick")
 	}
 	return nil
+}
+
+var contractPowersOfTen = [...]uint64{
+	1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+	10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+	1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000,
+}
+
+const contractCoefficientExponent = 32
+
+var contractCoefficientLimits = func() [2*contractCoefficientExponent + 1]decimal.Decimal {
+	var limits [2*contractCoefficientExponent + 1]decimal.Decimal
+	for at := range limits {
+		limits[at] = decimal.New(math.MaxInt64, int32(at)-contractCoefficientExponent)
+	}
+	return limits
+}()
+
+func fitsContractCoefficient(value decimal.Decimal) bool {
+	// A same-exponent comparison bounds the coefficient without copying it.
+	at := int64(value.Exponent()) + contractCoefficientExponent
+	return at >= 0 && at < int64(len(contractCoefficientLimits)) && value.Cmp(contractCoefficientLimits[at]) <= 0
+}
+
+// contractMultiple checks positive order terms without rounding or narrowing large coefficients.
+func contractMultiple(value, step decimal.Decimal) bool {
+	difference := int64(value.Exponent()) - int64(step.Exponent())
+	if difference > -int64(len(contractPowersOfTen)) && difference < int64(len(contractPowersOfTen)) &&
+		fitsContractCoefficient(value) && fitsContractCoefficient(step) {
+		numerator, divisor := uint64(value.CoefficientInt64()), uint64(step.CoefficientInt64())
+		if difference >= 0 {
+			hi, lo := bits.Mul64(numerator, contractPowersOfTen[difference])
+			return bits.Rem64(hi, lo, divisor) == 0
+		}
+		scale := contractPowersOfTen[-difference]
+		return numerator%scale == 0 && numerator/scale%divisor == 0
+	}
+	return value.Mod(step).IsZero()
 }
 
 func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o ContractOrder, now time.Time) (ContractAccount, ContractFill, error) {
@@ -142,7 +182,14 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 	if buy && price.GreaterThan(o.Limit) || !buy && price.LessThan(o.Limit) {
 		return a, ContractFill{}, errors.New("buy ceiling or sell floor exceeded")
 	}
-	at := slices.IndexFunc(a.Positions, func(p ContractPosition) bool { return p.Instrument.ID == i.ID && p.Side == o.Side })
+	at := -1
+	for n := range a.Positions {
+		p := &a.Positions[n]
+		if p.Instrument.ID == i.ID && p.Side == o.Side {
+			at = n
+			break
+		}
+	}
 	position := ContractPosition{Instrument: i, Side: o.Side, Leverage: o.Leverage}
 	if at >= 0 {
 		position = a.Positions[at]
@@ -163,13 +210,17 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 		if next.Available.Sign() < 0 {
 			return a, ContractFill{}, errors.New("insufficient balance for margin or premium and fees")
 		}
-		next.Positions = slices.Clone(a.Positions)
-		total := position.Quantity.Add(o.Quantity)
-		position.Entry = position.Entry.Mul(position.Quantity).Add(price.Mul(o.Quantity)).DivRound(total, 32)
-		position.Quantity, position.Margin = total, position.Margin.Add(margin)
 		if at < 0 {
-			next.Positions = append(next.Positions, position)
+			position.Entry = price.Round(32)
+			position.Quantity, position.Margin = o.Quantity, margin
+			next.Positions = make([]ContractPosition, len(a.Positions)+1)
+			copy(next.Positions, a.Positions)
+			next.Positions[len(a.Positions)] = position
 		} else {
+			total := position.Quantity.Add(o.Quantity)
+			position.Entry = position.Entry.Mul(position.Quantity).Add(price.Mul(o.Quantity)).DivRound(total, 32)
+			position.Quantity, position.Margin = total, position.Margin.Add(margin)
+			next.Positions = slices.Clone(a.Positions)
 			next.Positions[at] = position
 		}
 	} else {

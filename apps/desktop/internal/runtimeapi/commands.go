@@ -24,6 +24,7 @@ const (
 	OpenSpot            Command[SpotAccountRequest, engine.SpotAccount]         = "spot-open"
 	PrepareSpot         Command[PrepareSpotRequest, model.PaperPreview]         = "spot-prepare"
 	ConfirmSpot         Command[ID, model.SpotExecution]                        = "spot-confirm"
+	ConfirmSpotReceipt  Command[ID, model.PaperPreview]                         = "spot-confirm-receipt"
 	DismissSpot         Command[ID, Empty]                                      = "spot-dismiss"
 	BeginReplay         Command[ReplayStart, engine.Replay]                     = "replay-start"
 	ChangeReplay        Command[ReplayChange, engine.Replay]                    = "replay-change"

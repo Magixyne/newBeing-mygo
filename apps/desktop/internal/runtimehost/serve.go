@@ -26,6 +26,15 @@ const maxMCPRequestBytes = 129 << 20
 // Serve announces a listening runtime before serving requests. When present,
 // parent is a dedicated liveness pipe and Serve closes it on return if possible.
 func Serve(ctx context.Context, service workstation.Service, address, token string, parent io.Reader, ready io.Writer) error {
+	return serve(ctx, service, address, token, parent, ready, false)
+}
+
+// ServeExecution serves authenticated market and Paper commands on loopback.
+func ServeExecution(ctx context.Context, service workstation.Service, address, token string, parent io.Reader, ready io.Writer) error {
+	return serve(ctx, service, address, token, parent, ready, true)
+}
+
+func serve(ctx context.Context, service workstation.Service, address, token string, parent io.Reader, ready io.Writer, executionOnly bool) error {
 	if parent, ok := parent.(io.Closer); ok {
 		defer parent.Close()
 	}
@@ -57,15 +66,22 @@ func Serve(ctx context.Context, service workstation.Service, address, token stri
 		}()
 	}
 
-	mcpServer := mcp.NewServer(service)
-	mcpHTTP := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return mcpServer }, &sdk.StreamableHTTPOptions{
-		Stateless:    true,
-		JSONResponse: true,
-	})
+	commands := http.NewServeMux()
+	bindWorkspace(commands, service)
 	mux := http.NewServeMux()
 	mux.HandleFunc(runtimeapi.HealthPath, runtimeapi.ServeHealth)
-	mux.Handle("/v1/", Control(service))
-	mux.Handle(runtimeapi.MCPPath, http.MaxBytesHandler(mcpHTTP, maxMCPRequestBytes))
+	mux.Handle("/v1/", commands)
+	if !executionOnly {
+		bindReplayAndDrafts(commands, service)
+		bindBacktest(commands, service)
+		bindExperiments(commands, service)
+		mcpServer := mcp.NewServer(service)
+		mcpHTTP := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return mcpServer }, &sdk.StreamableHTTPOptions{
+			Stateless:    true,
+			JSONResponse: true,
+		})
+		mux.Handle(runtimeapi.MCPPath, http.MaxBytesHandler(mcpHTTP, maxMCPRequestBytes))
+	}
 	server := &http.Server{
 		Handler:           guard(bound, baseURL, token, mux),
 		BaseContext:       func(net.Listener) context.Context { return ctx },

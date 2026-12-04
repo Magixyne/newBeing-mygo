@@ -73,3 +73,29 @@ To use the GUI on a different machine, forward the same loopback port with `ssh 
 For MCP, configure `newbeing-runtime mcp` as the stdio command or use the daemon's `http://127.0.0.1:18743/mcp` endpoint with the bearer token. MCP can prepare a spot Paper review. Confirm or discard it from the GUI **Accounts** panel.
 
 Public venue requests require network access. Binance, Coinbase Exchange, OKX and Kraken supply spot data. OKX and Deribit supply derivatives data. All order execution is local simulation.
+
+### Dedicated Paper execution on Raspberry Pi
+
+Use the Linux ARM64 build on a 64-bit Raspberry Pi OS. For a 32-bit ARMv7 installation, build with `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7`. Run a persistent daemon and reuse the authenticated loopback connection across operations. Set `NEWBEING_RUNTIME_TOKEN` and use a dedicated `NEWBEING_DATA_DIR` to keep other runtimes from competing for the same SQLite writer.
+
+```sh
+./newbeing-runtime-arm64 serve --execution-only --listen 127.0.0.1:18743
+```
+
+This profile serves market, account, and Paper commands. Research, Replay mutation, strategy draft, and MCP endpoints are absent. An active Replay in the selected workspace still blocks Paper execution. Finish it from the regular runtime before switching profiles.
+
+Clients can prepare a spot review with `POST /v1/command/spot-prepare` and explicitly confirm its ID with `POST /v1/command/spot-confirm-receipt`. Send `Content-Type: application/json` and the runtime bearer token. The receipt endpoint accepts `{"id":"<review id>"}` and returns the saved `PaperPreview` and its `fill`. Retrying a confirmed ID returns the same receipt. The `spot-confirm` endpoint includes the full account history for existing clients.
+
+The first successful fill on an existing wallet moves its inline history into the SQLite journal in the same transaction as its balance and review update. Older runtimes require a pre-upgrade copy to open that wallet with complete history. Keep all clients and runtimes that share the database on the journal-aware version.
+
+Measure local validation, authenticated loopback dispatch, and durable settlement separately. The benchmark fixtures use temporary databases and deterministic quotes. Public venue round trips and storage durability determine real end-to-end latency on the device.
+
+On the Pi, set `TMPDIR` to an existing directory on the planned storage volume so that the benchmark measures that filesystem. These three commands measure authenticated loopback Paper, in-process derivative execution, and derivative SQLite commits respectively.
+
+```sh
+go -C apps/desktop test -mod=readonly ./internal/runtimehost -run '^$' -bench '^BenchmarkPaperLoopback$' -benchtime=256x -benchmem
+go -C apps/desktop test -mod=readonly ./internal/engine -run '^$' -bench '^BenchmarkDerivative(Validation|Fill)$' -benchtime=120ms -count=5 -cpu=1
+go -C apps/desktop test -mod=readonly ./internal/store -run '^$' -bench '^BenchmarkDerivativeSQLite$' -benchtime=120ms -count=5 -cpu=1
+```
+
+If Go is installed on the build machine only, cross-compile each package with `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go -C apps/desktop test -mod=readonly -c -o <file> <package>`. Copy the test executables to the Pi and run each with the corresponding `-test.run`, `-test.bench`, and `-test.benchtime` flags. The loopback benchmark reports p50, p95, and p99 per request. `history_1024` starts with a wallet containing 1,024 historical fills.

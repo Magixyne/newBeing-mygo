@@ -69,7 +69,7 @@ func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string,
 		if protection != nil {
 			d.Protection = *protection
 		}
-		a, err := readSpot(ctx, tx, id)
+		a, err := readSpotState(ctx, tx, id)
 		if err != nil {
 			return err
 		}
@@ -93,6 +93,19 @@ func (s *Store) Previews(ctx context.Context) ([]model.PaperPreview, error) {
 }
 
 func (s *Store) ConfirmPreview(ctx context.Context, id string, quote model.Quote) (model.PaperPreview, engine.SpotAccount, error) {
+	return s.confirmPreview(ctx, id, quote, true)
+}
+
+// ConfirmPreviewReceipt returns the durable fill without reading wallet history.
+func (s *Store) ConfirmPreviewReceipt(ctx context.Context, id string, quote model.Quote) (model.PaperPreview, error) {
+	preview, _, err := s.confirmPreview(ctx, id, quote, false)
+	if err != nil {
+		return model.PaperPreview{}, err
+	}
+	return preview, nil
+}
+
+func (s *Store) confirmPreview(ctx context.Context, id string, quote model.Quote, includeHistory bool) (model.PaperPreview, engine.SpotAccount, error) {
 	var d model.PaperPreview
 	var account engine.SpotAccount
 	err := s.writeLive(ctx, func(tx *sql.Tx) error {
@@ -104,13 +117,20 @@ func (s *Store) ConfirmPreview(ctx context.Context, id string, quote model.Quote
 		if quote.Market != d.Market {
 			return errors.New("quote does not belong to the preview market")
 		}
+		if !includeHistory && d.Status == "confirmed" {
+			return nil
+		}
 		_, settle, _ := strings.Cut(d.Market.Symbol, "/")
 		key, err := sharedID(d.Market.Exchange, settle)
 		if err != nil {
 			return err
 		}
-		account, err = readSpot(ctx, tx, key)
-		if err != nil || d.Status == "confirmed" {
+		if d.Status == "confirmed" {
+			account, err = readSpotAccount(ctx, tx, key)
+			return err
+		}
+		account, err = readSpotState(ctx, tx, key)
+		if err != nil {
 			return err
 		}
 		now := time.Now()
@@ -129,7 +149,13 @@ func (s *Store) ConfirmPreview(ctx context.Context, id string, quote model.Quote
 			return err
 		}
 		d.Status, d.Fill = "confirmed", &fill
-		return writePreview(ctx, tx, d)
+		if err := writePreview(ctx, tx, d); err != nil {
+			return err
+		}
+		if includeHistory {
+			account, err = readSpotAccount(ctx, tx, key)
+		}
+		return err
 	})
 	return d, account, err
 }

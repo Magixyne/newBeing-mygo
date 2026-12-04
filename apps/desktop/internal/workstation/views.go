@@ -187,19 +187,35 @@ func (s Service) AccountView(ctx context.Context) (model.AccountView, error) {
 }
 
 func (s Service) ConfirmOrder(ctx context.Context, id string) (model.SpotExecution, error) {
-	p, err := s.DB.Preview(ctx, id)
+	_, quote, err := s.confirmationQuote(ctx, id)
 	if err != nil {
 		return model.SpotExecution{}, err
+	}
+	preview, account, err := s.DB.ConfirmPreview(ctx, id, quote)
+	return model.SpotExecution{Preview: preview, Account: account}, err
+}
+
+func (s Service) ConfirmOrderReceipt(ctx context.Context, id string) (model.PaperPreview, error) {
+	preview, quote, err := s.confirmationQuote(ctx, id)
+	if err != nil || preview.Status == "confirmed" {
+		return preview, err
+	}
+	return s.DB.ConfirmPreviewReceipt(ctx, id, quote)
+}
+
+func (s Service) confirmationQuote(ctx context.Context, id string) (model.PaperPreview, model.Quote, error) {
+	p, err := s.DB.Preview(ctx, id)
+	if err != nil {
+		return model.PaperPreview{}, model.Quote{}, err
 	}
 	quote := model.Quote{Market: p.Market}
 	if p.Status != "confirmed" {
 		quote, err = s.Feed.Quote(ctx, p.Market)
 		if err != nil {
-			return model.SpotExecution{}, err
+			return model.PaperPreview{}, model.Quote{}, err
 		}
 	}
-	preview, account, err := s.DB.ConfirmPreview(ctx, id, quote)
-	return model.SpotExecution{Preview: preview, Account: account}, err
+	return p, quote, nil
 }
 
 func (s Service) AlphaLab(ctx context.Context) (model.AlphaLabView, error) {

@@ -70,25 +70,31 @@ func (s *Store) ContractFill(ctx context.Context, i engine.Instrument, q engine.
 	var account engine.ContractAccount
 	var fill engine.ContractFill
 	err = s.writeLive(ctx, func(tx *sql.Tx) error {
-		var err error
-		account, err = decode[engine.ContractAccount](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_contract_accounts WHERE id=?", id))
+		var accountPayload []byte
+		var fillPayload sql.Null[[]byte]
+		err := tx.QueryRowContext(ctx, `SELECT a.payload, f.payload
+			FROM desktop_contract_accounts AS a
+			LEFT JOIN desktop_contract_fills AS f ON f.account_id=a.id AND f.id=?
+			WHERE a.id=?`, o.ID, id).Scan(&accountPayload, &fillPayload)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("open an isolated Paper account first")
 		}
 		if err != nil {
 			return err
 		}
-		fill, err = decode[engine.ContractFill](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_contract_fills WHERE account_id=? AND id=?", id, o.ID))
-		if err == nil {
+		if err := json.Unmarshal(accountPayload, &account); err != nil {
+			return err
+		}
+		if fillPayload.Valid {
+			if err := json.Unmarshal(fillPayload.V, &fill); err != nil {
+				return err
+			}
 			prev := fill.ContractOrder
 			if prev.ID != o.ID || prev.InstrumentID != o.InstrumentID || prev.Action != o.Action || prev.Side != o.Side ||
 				prev.Leverage != o.Leverage || !prev.Quantity.Equal(o.Quantity) || !prev.Limit.Equal(o.Limit) {
 				return errors.New("duplicate derivatives order ID has different terms")
 			}
 			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
 		}
 		account, fill, err = engine.ExecuteContract(account, i, q, o, time.Now())
 		if err != nil {
