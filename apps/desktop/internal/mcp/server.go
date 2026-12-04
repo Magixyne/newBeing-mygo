@@ -2,14 +2,15 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/SwufeFox/newBeing/desktop/internal/workstation"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/shopspring/decimal"
@@ -117,14 +118,14 @@ func limitOr(n, fallback int) (int, error) {
 	if n == 0 {
 		return fallback, nil
 	}
-	if n < 2 || n > market.MaxLatestBars {
+	if n < 2 || n > model.MaxLatestBars {
 		return 0, errors.New("limit must be between 2 and 1000")
 	}
 	return n, nil
 }
 
-func parseWindow(count int, start, end, dataset string) (workstation.CandleWindow, error) {
-	w := workstation.CandleWindow{Count: count, DatasetID: dataset}
+func parseWindow(count int, start, end, dataset string) (model.CandleWindow, error) {
+	w := model.CandleWindow{Count: count, DatasetID: dataset}
 	if dataset != "" && (start != "" || end != "") {
 		return w, errors.New("use a frozen dataset or a date range")
 	}
@@ -143,13 +144,13 @@ func parseWindow(count int, start, end, dataset string) (workstation.CandleWindo
 	}
 	return w, err
 }
-func (in backtestRequest) window() (workstation.CandleWindow, error) {
+func (in backtestRequest) window() (model.CandleWindow, error) {
 	if in.Limit != 0 && (in.Dataset != "" || in.Start != "") {
-		return workstation.CandleWindow{}, errors.New("limit cannot be combined with a frozen dataset or date range")
+		return model.CandleWindow{}, errors.New("limit cannot be combined with a frozen dataset or date range")
 	}
 	n, err := limitOr(in.Limit, 280)
 	if err != nil {
-		return workstation.CandleWindow{}, err
+		return model.CandleWindow{}, err
 	}
 	return parseWindow(n, in.Start, in.End, in.Dataset)
 }
@@ -163,26 +164,48 @@ func requestMarket(ctx context.Context, s workstation.Service, requested selecti
 }
 
 func add[In any](server *sdk.Server, name, description string, readOnly, external bool, do func(context.Context, In) (record, error)) {
+	addTool(server, name, description, readOnly, external, nil, do)
+}
+
+func addJSON(server *sdk.Server, name, description string, readOnly, external bool, do func(context.Context, json.RawMessage) (record, error)) {
+	// Preserve the open object schema used by these tools. Their decoders accept
+	// wire types that Go schema inference cannot represent, including decimals.
+	schema := json.RawMessage(`{"type":"object","additionalProperties":true}`)
+	addTool(server, name, description, readOnly, external, schema, do)
+}
+
+func addTool[In any](server *sdk.Server, name, description string, readOnly, external bool, schema any, do func(context.Context, In) (record, error)) {
+	timeout := 50 * time.Second
+	switch name {
+	case "capture_alpha_daily", "capture_arbitrage_dataset", "import_alpha_dataset", "import_arbitrage_dataset",
+		"run_alpha", "run_arbitrage_experiment", "run_arbitrage_stress", "run_backtest", "rerun_backtest",
+		"run_research_sweep", "rerun_backtest_sweep", "run_research_evaluation":
+		timeout = 2 * time.Minute
+	}
 	destructive := false
-	sdk.AddTool(server, &sdk.Tool{Name: name, Description: description, Annotations: &sdk.ToolAnnotations{
+	sdk.AddTool(server, &sdk.Tool{Name: name, Description: description, InputSchema: schema, Annotations: &sdk.ToolAnnotations{
 		ReadOnlyHint: readOnly, OpenWorldHint: &external, DestructiveHint: &destructive,
 	}}, func(ctx context.Context, _ *sdk.CallToolRequest, in In) (*sdk.CallToolResult, record, error) {
-		ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		result, err := do(ctx, in)
+		if errors.Is(err, model.ErrResearchBusy) {
+			log.Printf("MCP tool %s: %v", name, err)
+		}
 		return nil, result, err
 	})
 }
 
 func Serve(ctx context.Context, service workstation.Service) error {
-	err := newServer(service).Run(ctx, &sdk.StdioTransport{})
+	err := NewServer(service).Run(ctx, &sdk.StdioTransport{})
 	if errors.Is(err, io.EOF) {
 		return nil
 	}
 	return err
 }
 
-func newServer(s workstation.Service) *sdk.Server {
+// NewServer registers the research tools, prompts, and resources for any MCP transport.
+func NewServer(s workstation.Service) *sdk.Server {
 	server := sdk.NewServer(&sdk.Implementation{Name: "newbeing-desktop-research", Version: "2.0.0"}, nil)
 	add(server, "get_workspace_context", "Read the active local market, Paper mode and Replay cursor.", true, false,
 		func(ctx context.Context, _ struct{}) (record, error) {
@@ -200,7 +223,7 @@ func newServer(s workstation.Service) *sdk.Server {
 		func(ctx context.Context, _ struct{}) (record, error) {
 			items := engine.Strategies()
 			drafts, err := s.DB.Drafts(ctx)
-			if errors.Is(err, store.ErrReplay) {
+			if errors.Is(err, model.ErrReplay) {
 				err = nil
 			}
 			if err != nil {
@@ -232,7 +255,7 @@ func newServer(s workstation.Service) *sdk.Server {
 			if r != nil {
 				m = in.selection.apply(r.Market)
 				if r.Market != m || in.Start != "" || in.End != "" {
-					return nil, store.ErrReplay
+					return nil, model.ErrReplay
 				}
 				candles = r.Bars[max(0, len(r.Bars)-n):]
 				source = "Frozen Replay · revealed bars only"
@@ -255,7 +278,7 @@ func newServer(s workstation.Service) *sdk.Server {
 			summary := record{"bars": len(candles)}
 			if len(candles) > 0 {
 				summary["startAt"] = candles[0].Timestamp
-				summary["endAtExclusive"] = candles[len(candles)-1].Timestamp + market.Interval(m.Timeframe).Milliseconds()
+				summary["endAtExclusive"] = candles[len(candles)-1].Timestamp + model.Interval(m.Timeframe).Milliseconds()
 			}
 			out := record{"market": m, "exchange": m.Exchange, "symbol": m.Symbol, "timeframe": m.Timeframe, "source": source, "summary": summary, "futureBarsLoaded": 0}
 			if in.IncludeBars {
@@ -271,7 +294,7 @@ func newServer(s workstation.Service) *sdk.Server {
 			}
 			if r != nil {
 				if in.apply(r.Market) != r.Market {
-					return nil, store.ErrReplay
+					return nil, model.ErrReplay
 				}
 				return record{"mode": "replay", "portfolio": r.Wallet, "market": r.Market}, nil
 			}
@@ -279,7 +302,7 @@ func newServer(s workstation.Service) *sdk.Server {
 			if err != nil {
 				return nil, err
 			}
-			if err := market.Validate(m); err != nil {
+			if err := model.ValidateMarket(m); err != nil {
 				return nil, err
 			}
 			_, quote, _ := strings.Cut(m.Symbol, "/")
@@ -301,7 +324,7 @@ func newServer(s workstation.Service) *sdk.Server {
 				return nil, err
 			}
 			if in.Open {
-				if _, err := s.DB.RequestNavigation(ctx, store.Navigation{Workspace: "research", ResultID: r.ResultID}); err != nil {
+				if _, err := s.DB.RequestNavigation(ctx, model.Navigation{Workspace: "research", ResultID: r.ResultID}); err != nil {
 					return record{"result": r, "navigationError": err.Error()}, nil
 				}
 			}
@@ -415,5 +438,6 @@ func newServer(s workstation.Service) *sdk.Server {
 		})
 	registerArbitrage(server, s)
 	registerWorkspace(server, s)
+	registerAlpha(server, s)
 	return server
 }

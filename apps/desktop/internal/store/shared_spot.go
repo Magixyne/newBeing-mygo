@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
 func sharedID(exchange, quote string) (string, error) {
-	if !slices.Contains(market.Exchanges, exchange) || !currency.MatchString(quote) || len(quote) < 2 {
+	if !slices.Contains(model.Exchanges, exchange) || !currency.MatchString(quote) || len(quote) < 2 {
 		return "", errors.New("invalid spot account settlement")
 	}
 	return "paper:shared-spot:v1:" + exchange + ":" + quote, nil

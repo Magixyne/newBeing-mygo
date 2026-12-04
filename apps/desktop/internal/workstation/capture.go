@@ -11,23 +11,8 @@ import (
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
 	"github.com/SwufeFox/newBeing/desktop/internal/market"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
-
-type CaptureInput struct {
-	MaxBytes   int            `json:"maxBytes,omitempty"`
-	Spot       *engine.Market `json:"spot,omitempty"`
-	Derivative string         `json:"derivativeInstrumentId,omitempty"`
-	DurationMS int64          `json:"maxDurationMs,omitempty"`
-	MaxEvents  int            `json:"maxEvents,omitempty"`
-	IntervalMS int64          `json:"intervalMs,omitempty"`
-}
-
-type CaptureResult struct {
-	Dataset  store.ArbDataset `json:"dataset"`
-	Stop     string           `json:"stopReason"`
-	Warnings []string         `json:"warnings"`
-}
 
 type evidenceFeed interface {
 	SpotRule(context.Context, engine.Market) (engine.InstrumentRule, error)
@@ -36,13 +21,13 @@ type evidenceFeed interface {
 	DerivativeEvidence(context.Context, engine.Instrument) ([]market.EventObservation, error)
 }
 
-func (s Service) Capture(ctx context.Context, in CaptureInput) (CaptureResult, error) {
+func (s Service) captureArb(ctx context.Context, in model.CaptureInput) (model.CaptureResult, error) {
 	if err := s.DB.LiveAllowed(ctx); err != nil {
-		return CaptureResult{}, err
+		return model.CaptureResult{}, err
 	}
 	f, ok := s.Feed.(evidenceFeed)
 	if !ok {
-		return CaptureResult{}, errors.New("public event feed unavailable")
+		return model.CaptureResult{}, errors.New("public event feed unavailable")
 	}
 	if in.DurationMS == 0 {
 		in.DurationMS = 8_000
@@ -58,7 +43,7 @@ func (s Service) Capture(ctx context.Context, in CaptureInput) (CaptureResult, e
 	}
 	if in.MaxBytes < 1000 || in.MaxBytes > 32_000_000 || in.DurationMS < 1000 || in.DurationMS > 120_000 || in.MaxEvents < 1 || in.MaxEvents > 2000 || in.IntervalMS < 500 || in.IntervalMS > 10_000 ||
 		in.Spot == nil && in.Derivative == "" {
-		return CaptureResult{}, errors.New("invalid capture targets or recording budget")
+		return model.CaptureResult{}, errors.New("invalid capture targets or recording budget")
 	}
 	bounded, cancel := context.WithTimeout(ctx, time.Duration(in.DurationMS)*time.Millisecond)
 	defer cancel()
@@ -67,7 +52,7 @@ func (s Service) Capture(ctx context.Context, in CaptureInput) (CaptureResult, e
 		read func(context.Context) ([]market.EventObservation, error)
 	}
 	targets := []target{}
-	result := CaptureResult{Stop: "duration", Warnings: []string{}}
+	result := model.CaptureResult{Stop: "duration", Warnings: []string{}}
 	if in.Spot != nil {
 		m := *in.Spot
 		r, err := f.SpotRule(bounded, m)
@@ -95,8 +80,8 @@ collect:
 	for {
 		for _, t := range targets {
 			if err := s.DB.LiveAllowed(bounded); err != nil {
-				if errors.Is(err, store.ErrReplay) {
-					return CaptureResult{}, err
+				if errors.Is(err, model.ErrReplay) {
+					return model.CaptureResult{}, err
 				}
 				if bounded.Err() != nil {
 					break collect

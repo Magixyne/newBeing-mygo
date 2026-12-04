@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
 func (s *Store) Result(ctx context.Context, id string) (engine.Result, error) {
@@ -32,7 +33,7 @@ func (s *Store) Sweep(ctx context.Context, id string) (engine.SweepResult, error
 	return result, s.LiveAllowed(ctx)
 }
 
-func (s *Store) SaveSweep(ctx context.Context, data Dataset, result engine.SweepResult) (engine.SweepResult, error) {
+func (s *Store) SaveSweep(ctx context.Context, data model.Dataset, result engine.SweepResult) (engine.SweepResult, error) {
 	if data.Market != result.Market {
 		return engine.SweepResult{}, errors.New("sweep and dataset markets differ")
 	}
@@ -78,7 +79,7 @@ func (s *Store) Evaluation(ctx context.Context, id string) (engine.HoldoutResult
 	return saved, s.LiveAllowed(ctx)
 }
 
-func (s *Store) SaveEvaluation(ctx context.Context, data Dataset, r engine.HoldoutResult) (engine.HoldoutResult, error) {
+func (s *Store) SaveEvaluation(ctx context.Context, data model.Dataset, r engine.HoldoutResult) (engine.HoldoutResult, error) {
 	if len(r.Training) == 0 || r.Train.Start != 0 || r.Train.End < 2 || r.Test.Start != r.Train.End ||
 		r.Test.End != len(data.History.Bars) || r.Test.End-r.Test.Start < 2 || r.Holdout.Market != data.Market {
 		return engine.HoldoutResult{}, errors.New("evaluation and candle segments do not match")
@@ -126,16 +127,8 @@ func (s *Store) SaveEvaluation(ctx context.Context, data Dataset, r engine.Holdo
 	return r, err
 }
 
-type EvaluationSummary struct {
-	ID      string   `json:"id"`
-	Mode    string   `json:"mode"`
-	Created int64    `json:"createdAt"`
-	Train   *float64 `json:"trainReturn"`
-	Test    *float64 `json:"testReturn"`
-}
-
-func (s *Store) EvaluationHistory(ctx context.Context, datasetID, strategy string) ([]EvaluationSummary, error) {
-	return readLocalList[EvaluationSummary](ctx, s, `
+func (s *Store) EvaluationHistory(ctx context.Context, datasetID, strategy string) ([]model.EvaluationSummary, error) {
+	return readLocalList[model.EvaluationSummary](ctx, s, `
 		SELECT json_object('id', id, 'mode', mode, 'createdAt', created_at,
 			'trainReturn', train_return, 'testReturn', test_return)
 		FROM (

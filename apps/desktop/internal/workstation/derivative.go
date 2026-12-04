@@ -5,14 +5,14 @@ import (
 	"errors"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
 type ContractFeed interface {
 	Instrument(context.Context, string) (engine.Instrument, error)
 	Instruments(context.Context, string, string) ([]engine.Instrument, error)
 	ContractQuote(context.Context, engine.Instrument) (engine.ContractQuote, error)
-	ContractHistory(context.Context, engine.Instrument) (market.History, error)
+	ContractHistory(context.Context, engine.Instrument) (model.History, error)
 }
 
 func (s Service) Contracts(ctx context.Context) (ContractFeed, error) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	"github.com/egoist/mygo/ui"
 	"github.com/shopspring/decimal"
 )
@@ -24,7 +25,7 @@ func (a *desktop) openShared() {
 	}
 	_, quote, _ := strings.Cut(m.Symbol, "/")
 	a.work("Opening Paper account…", func(ctx context.Context) (commit, error) {
-		acc, err := a.service.DB.OpenSharedSpot(ctx, m.Exchange, quote)
+		acc, err := api.OpenSpot.Call(ctx, a.runtime, api.SpotAccountRequest{Exchange: m.Exchange, Quote: quote})
 		return func() {
 			a.shared.account = &acc
 			a.status = fmt.Sprintf("Paper account opened · %s %s", acc.Balances[quote].Available(), quote)
@@ -53,7 +54,7 @@ func (a *desktop) prepareSpot() {
 	}
 	side := a.shared.side
 	a.work("Checking instrument and public price…", func(ctx context.Context) (commit, error) {
-		p, err := a.service.PrepareOrder(ctx, m, side, quantity, protection)
+		p, err := api.PrepareSpot.Call(ctx, a.runtime, api.PrepareSpotRequest{Market: m, Side: side, Quantity: quantity, Protection: protection})
 		return func() { a.ticketPreview = &p }, err
 	})
 }
@@ -129,12 +130,8 @@ func (a *desktop) sharedTicket(c *ui.Context) {
 
 func (a *desktop) loadAccounts() {
 	a.work("Loading Paper accounts…", func(ctx context.Context) (commit, error) {
-		overview, err := a.service.DB.Accounts(ctx)
-		if err != nil {
-			return nil, err
-		}
-		p, err := a.service.DB.Previews(ctx)
-		return func() { a.accounts, a.previews = overview, p }, err
+		view, err := api.Accounts.Call(ctx, a.runtime, api.Empty{})
+		return func() { a.accounts, a.previews = view.Accounts, view.Previews }, err
 	})
 }
 

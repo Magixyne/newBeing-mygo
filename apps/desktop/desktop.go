@@ -11,9 +11,8 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
-	"github.com/SwufeFox/newBeing/desktop/internal/workstation"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/shopspring/decimal"
@@ -61,16 +60,16 @@ type desktop struct {
 	sma20, sma50, ema20, bb, volume, indicatorsOpen bool
 
 	window                    *mygo.Window
-	previews                  []store.PaperPreview
-	ticketPreview             *store.PaperPreview
-	prefs                     store.Preferences
+	previews                  []model.PaperPreview
+	ticketPreview             *model.PaperPreview
+	prefs                     model.Preferences
 	watch                     watchView
 	shared                    sharedView
 	ai                        aiView
 	inspectorTab              string
 	settingsOpen, aiOpen      bool
 	accountsOpen              bool
-	accounts                  store.Accounts
+	accounts                  model.Accounts
 	cancelWork                func()
 	announced                 string
 	navigationSeen            string
@@ -82,14 +81,15 @@ type desktop struct {
 	opportunities                             opportunityView
 	contracts                                 contractView
 	sweep                                     sweepView
+	alpha                                     alphaView
 	ctx                                       context.Context
-	service                                   workstation.Service
+	runtime                                   *api.Client
 	invalidate                                func()
 	tab                                       string
 	market                                    engine.Market
 	pair, exchange, timeframe                 string
-	dataset                                   store.Dataset
-	quote                                     *market.Quote
+	dataset                                   model.Dataset
+	quote                                     *model.Quote
 	replay                                    *engine.Replay
 	exhausted                                 bool
 	strategy                                  string
@@ -99,7 +99,7 @@ type desktop struct {
 	capital, allocation, fee, slippage        string
 	stopLoss, takeProfit                      string
 	researchRange, researchAdvanced           bool
-	researchSample                            *store.Dataset
+	researchSample                            *model.Dataset
 	compactPane                               int
 	strategyDrafts                            map[string]map[string]*string
 	lastMomentumReversal                      bool
@@ -108,7 +108,7 @@ type desktop struct {
 	replayStop, replayTarget                  string
 	results                                   []engine.Result
 	result                                    *engine.Result
-	resultSample                              *store.Dataset
+	resultSample                              *model.Dataset
 	comparisonID                              string
 	showTrades                                bool
 	researchTrades                            ui.ListState
@@ -118,9 +118,9 @@ type desktop struct {
 	statusError                               bool
 }
 
-func newDesktop(ctx context.Context, s workstation.Service) *desktop {
+func newDesktop(ctx context.Context, runtime *api.Client) *desktop {
 	a := &desktop{
-		ctx: ctx, service: s, tab: markets, prefs: store.Preferences{Inspector: 310, Watchlist: 188}, watch: watchView{show: true}, volume: true, inspectorTab: "Ticket", pair: "BTC/USDT", exchange: "binance", timeframe: "15m",
+		ctx: ctx, runtime: runtime, tab: research, compactPane: 1, prefs: model.Preferences{Inspector: 310, Watchlist: 188}, watch: watchView{show: true}, volume: true, inspectorTab: "Ticket", pair: "BTC/USDT", exchange: "binance", timeframe: "15m",
 		capital: "10000", allocation: "20", fee: "0.10", slippage: "0.05", researchCount: "280",
 		playSpeed: "1×", orderType: "market", zoom: "80", strategies: engine.Strategies(), status: "Opening workspace…",
 	}
@@ -128,6 +128,8 @@ func newDesktop(ctx context.Context, s workstation.Service) *desktop {
 	a.selectStrategy(a.strategies[0].ID)
 	a.contracts = newContractView()
 	a.sweep = newSweepView()
+	a.alpha = newAlphaView()
+	a.alpha.mode = alphaResearchMode
 	a.opportunities.mode, a.opportunities.duration = "Evidence", "8"
 	a.shared.side = "buy"
 	a.ai.expression = "close / ts_delay(close, 5) - 1"
@@ -136,7 +138,7 @@ func newDesktop(ctx context.Context, s workstation.Service) *desktop {
 }
 
 func (a *desktop) resetCutoff() {
-	a.cutoff = time.Now().UTC().Add(-48 * market.Interval(a.timeframe)).Format(cutoffLayout)
+	a.cutoff = time.Now().UTC().Add(-48 * model.Interval(a.timeframe)).Format(cutoffLayout)
 }
 
 func (a *desktop) selectStrategy(id string) {
@@ -168,11 +170,15 @@ func (a *desktop) selectStrategy(id string) {
 type commit func()
 
 func (a *desktop) work(label string, job func(context.Context) (commit, error)) {
+	a.workFor(label, 50*time.Second, job)
+}
+
+func (a *desktop) workFor(label string, timeout time.Duration, job func(context.Context) (commit, error)) {
 	if a.busy {
 		return
 	}
 	a.busy, a.status, a.statusError = true, label, false
-	ctx, cancel := context.WithTimeout(a.ctx, 50*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, timeout)
 	a.cancelWork = cancel
 	go func() {
 		defer cancel()
@@ -202,18 +208,11 @@ func (a *desktop) work(label string, job func(context.Context) (commit, error)) 
 
 func (a *desktop) restore() {
 	a.work("Loading local workspace…", func(ctx context.Context) (commit, error) {
-		m, err := a.service.DB.Market(ctx)
+		view, err := api.Workspace.Call(ctx, a.runtime, api.Empty{})
 		if err != nil {
 			return nil, err
 		}
-		active, err := a.service.DB.ActiveReplay(ctx)
-		if err != nil {
-			return nil, err
-		}
-		prefs, err := a.service.DB.Preferences(ctx)
-		if err != nil {
-			return nil, err
-		}
+		m, active, prefs := view.Market, view.Replay, view.Preferences
 		return func() {
 			a.prefs = prefs
 			if prefs.Language != "" {
@@ -221,12 +220,10 @@ func (a *desktop) restore() {
 			}
 			a.pair, a.exchange, a.timeframe = m.Symbol, m.Exchange, m.Timeframe
 			a.resetCutoff()
-			a.replay = active
 			if active != nil {
-				a.journalNotes, a.journalTags = active.Notes, strings.Join(active.Tags, ", ")
-				a.tab = replayView
+				a.showReplay(active)
 			} else {
-				a.loadMarket()
+				a.refreshResearch()
 			}
 		}, nil
 	})
@@ -235,66 +232,42 @@ func (a *desktop) restore() {
 func (a *desktop) selection() engine.Market {
 	symbol := strings.Replace(strings.ToUpper(strings.TrimSpace(a.pair)), "-", "/", 1)
 	if symbol != "" && !strings.Contains(symbol, "/") {
-		symbol += "/" + market.DefaultQuote(a.exchange)
+		symbol += "/" + model.DefaultQuote(a.exchange)
 	}
 	return engine.Market{Symbol: symbol, Exchange: a.exchange, Timeframe: a.timeframe}
 }
 
 func (a *desktop) loadMarket() {
 	m := a.selection()
-	if err := market.Validate(m); err != nil {
+	if err := model.ValidateMarket(m); err != nil {
 		a.status, a.statusError = err.Error(), true
 		return
 	}
 	previous := a.market
 	a.work("Loading "+m.Symbol+" on "+m.Exchange+"…", func(ctx context.Context) (commit, error) {
-		type historyResult struct {
-			history store.Dataset
-			err     error
-		}
-		history := make(chan historyResult, 1)
-		go func() {
-			d, err := a.service.History(ctx, m, 280)
-			history <- historyResult{d, err}
-		}()
-		watch, watchErr := a.service.DB.Watchlist(ctx, m.Exchange)
-		_, settle, _ := strings.Cut(m.Symbol, "/")
-		shared, sharedErr := a.service.DB.SharedSpot(ctx, m.Exchange, settle)
-		q, quoteErr := a.service.Feed.Quote(ctx, m)
-		d := <-history
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if d.err != nil && quoteErr != nil && previous != m {
-			return nil, fmt.Errorf("could not apply %s on %s: %w", m.Symbol, m.Exchange, errors.Join(d.err, quoteErr))
-		}
-		if err := a.service.DB.SetMarket(ctx, m); err != nil {
+		view, err := api.LoadMarket.Call(ctx, a.runtime, api.MarketRequest{Market: m, SameMarket: previous == m})
+		if err != nil {
 			return nil, err
 		}
 		return func() {
 			if a.market != m {
 				a.chartOffset = 0
-				a.dataset, a.quote = store.Dataset{}, nil
+				a.dataset, a.quote = model.Dataset{}, nil
 				if a.market.Exchange != m.Exchange || a.market.Symbol != m.Symbol {
 					a.ticketPreview = nil
 					a.shared.quantity, a.shared.limit = "", ""
 				}
 			}
 			a.market, a.pair = m, m.Symbol
-			a.acceptWatchlist(m.Exchange, watch)
-			a.shared.account = shared
-			if d.err == nil {
-				a.dataset = d.history
+			a.acceptWatchlist(m.Exchange, view.Watchlist)
+			a.shared.account, a.quote = view.Account, view.Quote
+			if view.Dataset != nil {
+				a.dataset = *view.Dataset
 				a.ai.factor = nil
 			}
-			if quoteErr == nil {
-				a.quote = &q
-			} else {
-				a.quote = nil
-			}
-			if err := errors.Join(d.err, quoteErr, watchErr, sharedErr); err != nil {
-				a.status, a.statusError = err.Error(), true
-				if d.err != nil && len(a.dataset.History.Bars) > 0 {
+			if len(view.Warnings) != 0 {
+				a.status, a.statusError = strings.Join(view.Warnings, " · "), true
+				if view.Dataset == nil && len(a.dataset.History.Bars) > 0 {
 					a.status = "Showing retained candles. " + a.status
 				}
 			}
@@ -318,10 +291,7 @@ func (a *desktop) changeTab(tab string) {
 		a.loadMarket()
 	}
 	if tab == research {
-		a.work("Loading saved runs…", func(ctx context.Context) (commit, error) {
-			results, err := a.service.DB.Results(ctx)
-			return func() { a.results = results }, err
-		})
+		a.refreshResearch()
 	}
 }
 
@@ -373,7 +343,7 @@ func (a *desktop) submitBacktest() {
 		}
 	}
 	id := a.strategy
-	window := workstation.CandleWindow{}
+	window := model.CandleWindow{}
 	sample := a.researchSample
 	if sample == nil {
 		window, err = a.candleWindow()
@@ -385,17 +355,15 @@ func (a *desktop) submitBacktest() {
 		return
 	}
 	a.work("Running backtest with completed candles…", func(ctx context.Context) (commit, error) {
-		if sample != nil {
-			result, err := a.service.BacktestDataset(ctx, *sample, id, params, c)
-			return a.showResult(result), err
-		}
-		result, err := a.service.BacktestWindow(ctx, m, id, params, c, window)
+		result, err := api.RunBacktest.Call(ctx, a.runtime, api.BacktestRequest{
+			Market: m, Strategy: id, Parameters: params, Config: c, Window: window, Sample: sample,
+		})
 		return a.showResult(result), err
 	})
 }
 
-func (a *desktop) candleWindow() (workstation.CandleWindow, error) {
-	var w workstation.CandleWindow
+func (a *desktop) candleWindow() (model.CandleWindow, error) {
+	var w model.CandleWindow
 	var err error
 	if a.researchRange {
 		w.Start, err = time.Parse(cutoffLayout, strings.TrimSpace(a.researchStart))
@@ -409,8 +377,8 @@ func (a *desktop) candleWindow() (workstation.CandleWindow, error) {
 		return w, nil
 	}
 	w.Count, err = strconv.Atoi(strings.TrimSpace(a.researchCount))
-	if err != nil || w.Count < 2 || w.Count > market.MaxLatestBars {
-		return w, fmt.Errorf("enter a whole number of candles from 2 to %d", market.MaxLatestBars)
+	if err != nil || w.Count < 2 || w.Count > model.MaxLatestBars {
+		return w, fmt.Errorf("enter a whole number of candles from 2 to %d", model.MaxLatestBars)
 	}
 	return w, nil
 }
@@ -434,7 +402,7 @@ func (a *desktop) selectResult(result engine.Result) {
 }
 
 func (a *desktop) restoreResult(result engine.Result) {
-	if err := market.Validate(result.Market); err != nil {
+	if err := model.ValidateMarket(result.Market); err != nil {
 		a.setError(err)
 		return
 	}
@@ -463,9 +431,9 @@ func (a *desktop) restoreResult(result engine.Result) {
 }
 
 func (a *desktop) runAgain() {
-	saved := *a.result
+	id := a.result.ResultID
 	a.work("Verifying saved run against its frozen candles…", func(ctx context.Context) (commit, error) {
-		result, err := a.service.Rerun(ctx, saved)
+		result, err := api.RerunBacktest.Call(ctx, a.runtime, api.ID{ID: id})
 		return a.showResult(result), err
 	})
 }
@@ -482,35 +450,50 @@ func (a *desktop) beginReplay() {
 	}
 	m := a.selection()
 	a.work("Freezing completed historical candles…", func(ctx context.Context) (commit, error) {
-		session, err := a.service.BeginReplay(ctx, m, t)
-		return func() {
-			a.dataset, a.result, a.results, a.quote = store.Dataset{}, nil, nil, nil
-			a.exhausted, a.replay = false, &session
-			a.compactPane = 0
-			a.researchSample = nil
-			a.journalNotes, a.journalTags = "", ""
-			a.chartOffset = 0
-			a.contracts = newContractView()
-			a.sweep = newSweepView()
-			a.opportunities = opportunityView{mode: "Evidence", duration: "8"}
-			a.shared.account, a.ticketPreview = nil, nil
-			a.accounts, a.accountsOpen, a.previews = store.Accounts{}, false, nil
-			a.marketTools = marketTools{}
-			a.ai.factor, a.ai.contextText = nil, ""
-		}, err
+		session, err := api.BeginReplay.Call(ctx, a.runtime, api.ReplayStart{Market: m, Cutoff: t})
+		return func() { a.showReplay(&session) }, err
 	})
 }
 
-func (a *desktop) replayCommand(cmd store.ReplayCommand) {
+func (a *desktop) showReplay(session *engine.Replay) {
+	a.stopPlayback()
+	a.tab, a.compactPane = replayView, 0
+	a.dataset, a.result, a.results, a.quote = model.Dataset{}, nil, nil, nil
+	a.replay, a.exhausted, a.researchSample, a.resultSample = session, false, nil, nil
+	a.journalNotes, a.journalTags = session.Notes, strings.Join(session.Tags, ", ")
+	a.chartOffset = 0
+	a.contracts, a.sweep = newContractView(), newSweepView()
+	a.alpha = newAlphaView()
+	a.alpha.mode = alphaResearchMode
+	a.opportunities = opportunityView{mode: "Evidence", duration: "8"}
+	a.shared.account, a.ticketPreview = nil, nil
+	a.accounts, a.accountsOpen, a.previews = model.Accounts{}, false, nil
+	a.marketTools = marketTools{}
+	a.ai.factor, a.ai.contextText = nil, ""
+}
+
+func (a *desktop) syncReplay(session *engine.Replay) {
+	if session != nil && (!a.frozen() || a.replay.ID != session.ID) {
+		a.showReplay(session)
+		return
+	}
+	a.stopPlayback()
+	a.replay, a.exhausted = session, false
+	if session == nil {
+		a.status = "Replay ended in another window"
+	}
+}
+
+func (a *desktop) replayCommand(cmd model.ReplayCommand) {
 	r := a.replay
 	a.work("Updating Replay…", func(ctx context.Context) (commit, error) {
-		current, err := a.service.DB.ReplayCommand(ctx, r.ID, r.Revision, cmd)
-		if errors.Is(err, store.ErrNoNext) {
+		current, err := api.ChangeReplay.Call(ctx, a.runtime, api.ReplayChange{ID: r.ID, Revision: r.Revision, Command: cmd})
+		if errors.Is(err, model.ErrNoNext) {
 			return func() { a.stopPlayback(); a.exhausted, a.status = true, err.Error() }, nil
 		}
-		if errors.Is(err, store.ErrConflict) {
-			active, reloadErr := a.service.DB.ActiveReplay(ctx)
-			return func() { a.stopPlayback(); a.replay, a.exhausted, a.status = active, false, err.Error() }, reloadErr
+		if errors.Is(err, model.ErrConflict) {
+			view, reloadErr := api.Workspace.Call(ctx, a.runtime, api.Empty{})
+			return func() { a.syncReplay(view.Replay); a.status = err.Error() }, reloadErr
 		}
 		return func() {
 			a.replay = &current
@@ -550,7 +533,7 @@ func (a *desktop) trade(side string) {
 				return
 			}
 		}
-		a.replayCommand(store.ReplayCommand{Action: "order", Order: order})
+		a.replayCommand(model.ReplayCommand{Action: "order", Order: order})
 		return
 	}
 }
@@ -583,8 +566,13 @@ func (a *desktop) view(c *ui.Context) {
 		ui.Box(c).Height(1).Background(border)
 		if a.frozen() {
 			a.replayTransport(c)
-		} else if a.tab != derivatives && (a.tab != research || a.researchSample == nil) {
-			a.marketControls(c, width)
+		} else {
+			if a.tab != derivatives && (a.tab != research || a.alpha.mode != alphaResearchMode && a.researchSample == nil) {
+				a.marketControls(c, width)
+			}
+			if a.tab == research {
+				a.researchModeSelector(c)
+			}
 		}
 		a.workspaceLayout(c, width)
 		ui.Row(c).MinHeight(29).Padding(3, 15).Gap(8).AlignItems(ui.Center).Background(panel).Children(func() {
@@ -619,12 +607,12 @@ func button(c *ui.Context, label string, primary, disabled bool, onClick func())
 
 func (a *desktop) marketControls(c *ui.Context, width float32) {
 	ui.Row(c).Gap(8).Padding(10, 16, 0).Children(func() {
-		ui.Select(c, &a.exchange, market.Exchanges).Width(137).Label(tr(c, "Exchange")).Disabled(a.busy)
-		if !slices.Contains(market.Timeframes(a.exchange), a.timeframe) {
+		ui.Select(c, &a.exchange, model.Exchanges).Width(137).Label(tr(c, "Exchange")).Disabled(a.busy)
+		if !slices.Contains(model.Timeframes(a.exchange), a.timeframe) {
 			a.timeframe = "15m"
 		}
 		pair := ui.TextInput(c, &a.pair).Width(126).Label(tr(c, "Spot pair")).Placeholder("BTC / BTC-USDT").Disabled(a.busy)
-		ui.Select(c, &a.timeframe, market.Timeframes(a.exchange)).Width(76).Label(tr(c, "Timeframe")).Disabled(a.busy)
+		ui.Select(c, &a.timeframe, model.Timeframes(a.exchange)).Width(76).Label(tr(c, "Timeframe")).Disabled(a.busy)
 		if a.tab == markets {
 			dirty := a.selection() != a.market
 			label := "Refresh market"
@@ -660,7 +648,11 @@ func (a *desktop) mainPanel(c *ui.Context, fill bool) {
 			return
 		}
 		if a.tab == research {
-			a.resultPanel(c, fill)
+			if a.alpha.mode == alphaResearchMode {
+				a.alphaReport(c, fill)
+			} else {
+				a.resultPanel(c, fill)
+			}
 			return
 		}
 		bars, m, source := a.dataset.History.Bars, a.dataset.Market, a.dataset.History.Source
@@ -692,6 +684,7 @@ func (a *desktop) mainPanel(c *ui.Context, fill bool) {
 				button(c, "Research these candles", false, a.busy || a.selection() != a.market, func() {
 					snapshot := a.dataset
 					a.researchSample = &snapshot
+					a.alpha.mode = 0
 					a.changeTab(research)
 				})
 			}
@@ -723,7 +716,11 @@ func (a *desktop) inspector(c *ui.Context) {
 		case markets:
 			a.marketInspector(c)
 		case research:
-			a.researchInspector(c)
+			if a.alpha.mode == alphaResearchMode {
+				a.alphaInspector(c)
+			} else {
+				a.researchInspector(c)
+			}
 		case replayView:
 			a.replayInspector(c)
 		case derivatives:
@@ -810,7 +807,7 @@ func (a *desktop) researchInspector(c *ui.Context) {
 		ui.Checkbox(c, &a.researchRange, tr(c, "Use a historical range")).Disabled(a.busy)
 		if a.researchRange {
 			if a.researchEnd == "" && a.researchStart == "" {
-				step := market.Interval(a.timeframe)
+				step := model.Interval(a.timeframe)
 				end := time.Now().UTC().Truncate(step)
 				a.researchEnd, a.researchStart = end.Format(cutoffLayout), end.Add(-280*step).Format(cutoffLayout)
 			}
@@ -918,7 +915,7 @@ func (a *desktop) replayInspector(c *ui.Context) {
 			ui.Text(c, order.Error).TextColor(amber).Wrap()
 		}
 		if order.Status == "submitted" {
-			button(c, "Cancel "+order.ID[:min(6, len(order.ID))], false, a.busy, func() { a.replayCommand(store.ReplayCommand{Action: "cancel", CancelID: order.ID}) })
+			button(c, "Cancel "+order.ID[:min(6, len(order.ID))], false, a.busy, func() { a.replayCommand(model.ReplayCommand{Action: "cancel", CancelID: order.ID}) })
 		}
 	}
 	ui.Box(c).Height(1).Background(border)

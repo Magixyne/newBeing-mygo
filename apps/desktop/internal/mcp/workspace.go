@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/SwufeFox/newBeing/desktop/internal/workstation"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -15,10 +15,11 @@ const workflowGuide = `# newBeing local research
 1. Read get_workspace_context and list_strategies. Reviewed strategies execute in the Go engine. Custom source drafts are text.
 2. Use get_market_data or a frozen dataset. Preserve source, visible UTC range, market, strategy version, and assumptions in the report. Keep validation and final-test evidence distinct.
 3. For multi-leg research capture or import an event dataset, verify its quality and lot rules, then freeze the experiment. Read recorded fills and reconciliation before comparing paired stress runs.
-4. During Replay only matching revealed data and the isolated wallet are accessible. Paper previews require confirmation in the native window.
+4. For cross-asset AlphaLab research, freeze a point-in-time panel, run an expression and review its local screening results. Compare PnL on matching session dates when a reference is available.
+5. During Replay only matching revealed data and the isolated wallet are accessible. Paper previews require confirmation in the native window.
 `
 const boundariesGuide = `# Data and execution
-The app uses a local SQLite file and an MCP stdio process. Your MCP client decides whether to transmit evidence to a model provider. All fills are local Paper simulations. Saved expressions and draft source cannot submit orders. An unreconciled result, unknown funding, or missing FX remains unavailable evidence.
+The app uses a local SQLite file. MCP is available through the runtime over stdio or authenticated local HTTP. Your MCP client decides whether to transmit evidence to a model provider. All fills are local Paper simulations. Saved expressions and draft source cannot submit orders. An unreconciled result, unknown funding, or missing FX remains unavailable evidence.
 `
 
 func registerGuidance(server *sdk.Server) {
@@ -48,12 +49,12 @@ func registerGuidance(server *sdk.Server) {
 	prompt("research_question", "Plan research from evidence", "question", func(v string, _ map[string]string) string { return "Research question\n" + v + "\n\n" + workflowGuide })
 	prompt("explain_result", "Explain a saved research artifact", "result_id", func(v string, args map[string]string) string {
 		lookup := map[string]string{"backtest": "get_backtest_result", "sweep": "get_research_sweep", "arbitrage-dataset": "get_arbitrage_dataset",
-			"arbitrage-experiment": "get_arbitrage_experiment", "arbitrage-run": "get_arbitrage_run", "arbitrage-stress": "get_arbitrage_stress"}
+			"alpha-run": "get_alpha_run", "arbitrage-experiment": "get_arbitrage_experiment", "arbitrage-run": "get_arbitrage_run", "arbitrage-stress": "get_arbitrage_stress"}
 		tool := lookup[args["research_type"]]
 		if tool == "" {
 			tool = "the read tool corresponding to the artifact type"
 		}
-		return "Read " + v + " with " + tool + ". " + workstation.ResearchPrompt("Evidence summary")
+		return "Read " + v + " with " + tool + ". " + model.ResearchPrompt("Evidence summary")
 	}, &sdk.PromptArgument{Name: "research_type"})
 	prompt("replay_review", "Review revealed Replay evidence", "", func(_ string, _ map[string]string) string {
 		return "Read the active Replay context and matching released bars. Review its isolated Paper portfolio. Respect the released cursor."
@@ -85,7 +86,7 @@ func registerWorkspace(server *sdk.Server, s workstation.Service) {
 				Parameters  map[string]any `json:"parameters,omitempty"`
 				Revision    int            `json:"revision,omitempty"`
 			}) (record, error) {
-				d := store.StrategyDraft{ID: in.ID, Name: in.Name, Description: in.Description, Source: in.Source, Parameters: in.Parameters, Revision: in.Revision}
+				d := model.StrategyDraft{ID: in.ID, Name: in.Name, Description: in.Description, Source: in.Source, Parameters: in.Parameters, Revision: in.Revision}
 				if action == "update_strategy" && (d.ID == "" || d.Revision < 1) {
 					return nil, errors.New("update_strategy requires the draft id and its current revision")
 				}
@@ -102,7 +103,7 @@ func registerWorkspace(server *sdk.Server, s workstation.Service) {
 			ResultID  string `json:"result_id,omitempty"`
 			ReplayID  string `json:"replay_id,omitempty"`
 		}) (record, error) {
-			n, err := s.DB.RequestNavigation(ctx, store.Navigation{Workspace: in.Workspace, ResultID: in.ResultID, ReplayID: in.ReplayID})
+			n, err := s.DB.RequestNavigation(ctx, model.Navigation{Workspace: in.Workspace, ResultID: in.ResultID, ReplayID: in.ReplayID})
 			return record{"state": n}, err
 		})
 	add(server, "prepare_order", "Prepare a spot Paper order for human review in the desktop Accounts panel.", false, true,
@@ -142,7 +143,7 @@ func registerWorkspace(server *sdk.Server, s workstation.Service) {
 			}
 			if replay != nil {
 				if in.Dataset != "" {
-					return nil, store.ErrReplay
+					return nil, model.ErrReplay
 				}
 				bars = replay.Bars
 			} else if in.Dataset != "" {

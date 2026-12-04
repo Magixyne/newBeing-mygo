@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
 )
 
@@ -38,7 +39,7 @@ func spotNative(m engine.Market) string {
 }
 
 func (c *Client) SpotRule(ctx context.Context, m engine.Market) (engine.InstrumentRule, error) {
-	if err := Validate(m); err != nil {
+	if err := model.ValidateMarket(m); err != nil {
 		return engine.InstrumentRule{}, err
 	}
 	base, quote, _ := strings.Cut(m.Symbol, "/")
@@ -149,7 +150,7 @@ func (c *Client) SpotRule(ctx context.Context, m engine.Market) (engine.Instrume
 }
 
 func (c *Client) SpotDepth(ctx context.Context, m engine.Market) (engine.EventPayload, error) {
-	if err := Validate(m); err != nil {
+	if err := model.ValidateMarket(m); err != nil {
 		return engine.EventPayload{}, err
 	}
 	q := url.Values{}

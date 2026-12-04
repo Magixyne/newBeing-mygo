@@ -10,17 +10,17 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/shopspring/decimal"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
 func (c *Client) SearchSpot(ctx context.Context, venue, query string) ([]string, error) {
-	if !slices.Contains(Exchanges, venue) || len(query) > 80 {
+	if !slices.Contains(model.Exchanges, venue) || len(query) > 80 {
 		return nil, errors.New("invalid venue or search")
 	}
 	q := strings.ToUpper(strings.TrimSpace(query))
 	matches := map[string]bool{}
 	add := func(pair string, active bool) {
-		if active && symbolPattern.MatchString(pair) &&
+		if active && model.ValidSpotSymbol(pair) &&
 			(strings.Contains(pair, q) || strings.Contains(strings.ReplaceAll(pair, "/", ""), q)) {
 			matches[pair] = true
 		}
@@ -81,7 +81,7 @@ func (c *Client) SearchSpot(ctx context.Context, venue, query string) ([]string,
 	for pair := range matches {
 		out = append(out, pair)
 	}
-	preferred := "/" + DefaultQuote(venue)
+	preferred := "/" + model.DefaultQuote(venue)
 	slices.SortFunc(out, func(a, b string) int {
 		score := func(pair string) int {
 			base, _, _ := strings.Cut(pair, "/")
@@ -107,25 +107,12 @@ func (c *Client) SearchSpot(ctx context.Context, venue, query string) ([]string,
 	return out[:min(40, len(out))], nil
 }
 
-func DefaultQuote(venue string) string {
-	if venue == "kraken" || venue == "coinbaseexchange" {
-		return "USD"
-	}
-	return "USDT"
-}
-
-type TradePrint struct {
-	Price, Quantity decimal.Decimal
-	At              int64
-	Side            string
-}
-
-func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]TradePrint, error) {
-	if err := Validate(m); err != nil {
+func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]model.TradePrint, error) {
+	if err := model.ValidateMarket(m); err != nil {
 		return nil, err
 	}
 	native := spotNative(m)
-	prints := []TradePrint{}
+	prints := []model.TradePrint{}
 	q := url.Values{"limit": {"24"}}
 	switch m.Exchange {
 	case "binance":
@@ -139,7 +126,7 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]TradePrin
 			if string(r["isBuyerMaker"]) == "true" {
 				side = "sell"
 			}
-			prints = append(prints, TradePrint{r.decimal("price"), r.decimal("qty"), r.decimal("time").IntPart(), side})
+			prints = append(prints, model.TradePrint{Price: r.decimal("price"), Quantity: r.decimal("qty"), At: r.decimal("time").IntPart(), Side: side})
 		}
 	case "okx":
 		q.Set("instId", native)
@@ -148,7 +135,7 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]TradePrin
 			return nil, err
 		}
 		for _, r := range rows {
-			prints = append(prints, TradePrint{r.decimal("px"), r.decimal("sz"), r.decimal("ts").IntPart(), r.string("side")})
+			prints = append(prints, model.TradePrint{Price: r.decimal("px"), Quantity: r.decimal("sz"), At: r.decimal("ts").IntPart(), Side: r.string("side")})
 		}
 	case "coinbaseexchange":
 		var rows []nativeRow
@@ -168,7 +155,7 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]TradePrin
 			case "sell":
 				side = "buy"
 			}
-			prints = append(prints, TradePrint{r.decimal("price"), r.decimal("size"), at.UnixMilli(), side})
+			prints = append(prints, model.TradePrint{Price: r.decimal("price"), Quantity: r.decimal("size"), At: at.UnixMilli(), Side: side})
 		}
 	case "kraken":
 		q = url.Values{"pair": {native}, "count": {"24"}}
@@ -202,7 +189,7 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]TradePrin
 				case "s":
 					side = "sell"
 				}
-				prints = append(prints, TradePrint{row.decimal("px"), row.decimal("sz"), row.decimal("time").Shift(3).IntPart(), side})
+				prints = append(prints, model.TradePrint{Price: row.decimal("px"), Quantity: row.decimal("sz"), At: row.decimal("time").Shift(3).IntPart(), Side: side})
 			}
 		}
 	}
@@ -211,7 +198,7 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]TradePrin
 			return nil, errors.New("venue returned an invalid trade print")
 		}
 	}
-	slices.SortStableFunc(prints, func(a, b TradePrint) int {
+	slices.SortStableFunc(prints, func(a, b model.TradePrint) int {
 		if a.At > b.At {
 			return -1
 		}

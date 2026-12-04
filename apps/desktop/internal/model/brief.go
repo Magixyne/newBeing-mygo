@@ -1,4 +1,4 @@
-package workstation
+package model
 
 import (
 	"crypto/sha256"
@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
 )
 
 type QuoteEvidence struct {
@@ -64,7 +63,7 @@ func FactorEvidenceKey(b Brief, expression string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%v:%d:%d:%s:%s", b.Market, b.BarCount, last, b.ReplayID, expression)))
 }
 
-func QuoteContext(q market.Quote, now time.Time) QuoteEvidence {
+func QuoteContext(q Quote, now time.Time) QuoteEvidence {
 	at := q.FreshnessTime()
 	out := QuoteEvidence{Bid: q.Bid.String(), Ask: q.Ask.String(), At: q.FetchedAt.UTC().Format(time.RFC3339Nano),
 		Source: q.Source, Stale: now.Sub(at) > 10*time.Second || now.Before(at)}

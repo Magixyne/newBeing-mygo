@@ -7,20 +7,16 @@ import (
 	"encoding/json"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/SwufeFox/newBeing/desktop/internal/workstation"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func readInput[T any](source any) (T, error) {
+func readInput[T any](source json.RawMessage) (T, error) {
 	var out T
-	data, err := json.Marshal(source)
-	if err != nil {
-		return out, err
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
+	d := json.NewDecoder(bytes.NewReader(source))
 	d.DisallowUnknownFields()
-	err = d.Decode(&out)
+	err := d.Decode(&out)
 	return out, err
 }
 
@@ -69,7 +65,7 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			if err != nil {
 				return nil, err
 			}
-			result, err := s.DB.RecordedOpportunities(ctx, in.DatasetID, buy, sell)
+			result, err := s.ArbOpportunities(ctx, in.DatasetID, buy, sell)
 
 			fees := "not applied"
 			if buy != nil && sell != nil {
@@ -77,16 +73,15 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			}
 			return record{"report": result, "items": result.Items, "feeBasis": fees}, err
 		})
-	add(server, "import_arbitrage_dataset", "Import recorded events and optional versioned instruments from a JSON capture.", false, false,
-		func(ctx context.Context, in record) (record, error) {
-			request, err := readInput[struct {
+	addJSON(server, "import_arbitrage_dataset", "Import a JSON capture containing events and optional instruments.", false, false,
+		func(ctx context.Context, in json.RawMessage) (record, error) {
+			if _, err := readInput[struct {
 				Events []engine.MarketEvent    `json:"events"`
 				Rules  []engine.InstrumentRule `json:"instruments,omitempty"`
-			}](in)
-			if err != nil {
+			}](in); err != nil {
 				return nil, err
 			}
-			meta, err := s.DB.SaveArbEvidence(ctx, request.Events, request.Rules)
+			meta, err := s.ImportArbDataset(ctx, bytes.NewReader(in))
 			return record{"manifest": meta}, err
 		})
 	add(server, "capture_arbitrage_dataset", "Record public spot depth and linear derivative evidence with a bounded budget.", false, true,
@@ -99,7 +94,7 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			Events     int    `json:"max_events,omitempty"`
 			Bytes      int    `json:"max_bytes,omitempty"`
 		}) (record, error) {
-			request := workstation.CaptureInput{Derivative: in.Derivative, DurationMS: in.Duration, IntervalMS: in.Interval, MaxEvents: in.Events, MaxBytes: in.Bytes}
+			request := model.CaptureInput{Derivative: in.Derivative, DurationMS: in.Duration, IntervalMS: in.Interval, MaxEvents: in.Events, MaxBytes: in.Bytes}
 			if in.Spot != "" {
 				m, err := s.DB.Market(ctx)
 				if err != nil {
@@ -112,7 +107,7 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 				m.Timeframe = "15m"
 				request.Spot = &m
 			}
-			out, err := s.Capture(ctx, request)
+			out, err := s.CaptureArb(ctx, request)
 			return record{"manifest": out.Dataset, "stopReason": out.Stop, "warnings": out.Warnings}, err
 		})
 	add(server, "list_arbitrage_instruments", "List source-backed rules or look up an immutable revision.", true, false,
@@ -135,8 +130,8 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			}
 			return nil, sql.ErrNoRows
 		})
-	add(server, "publish_arbitrage_instrument", "Publish a versioned rule with its exchange source and observation time.", false, false,
-		func(ctx context.Context, in record) (record, error) {
+	addJSON(server, "publish_arbitrage_instrument", "Publish a versioned rule with its exchange source and observation time. Pass the rule as spec.", false, false,
+		func(ctx context.Context, in json.RawMessage) (record, error) {
 			request, err := readInput[struct {
 				Spec engine.InstrumentRule `json:"spec"`
 			}](in)
@@ -146,15 +141,15 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			out, err := s.DB.PublishArbRule(ctx, request.Spec)
 			return record{"spec": out.Rule, "contentHash": out.Hash}, err
 		})
-	add(server, "freeze_arbitrage_experiment", "Publish a multi-leg experiment bound to immutable evidence.", false, false,
-		func(ctx context.Context, in record) (record, error) {
+	addJSON(server, "freeze_arbitrage_experiment", "Publish a multi-leg experiment bound to immutable evidence. Pass the experiment as draft.", false, false,
+		func(ctx context.Context, in json.RawMessage) (record, error) {
 			request, err := readInput[struct {
 				Draft engine.ArbDraft `json:"draft"`
 			}](in)
 			if err != nil {
 				return nil, err
 			}
-			out, err := s.DB.FreezeArb(ctx, request.Draft)
+			out, err := s.FreezeArb(ctx, request.Draft)
 			return record{"spec": out}, err
 		})
 	add(server, "list_arbitrage_experiments", "List native frozen experiments.", true, false,
@@ -177,9 +172,9 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 	add(server, "run_arbitrage_experiment", "Run, pause, or resume deterministic event-level matching.", false, false,
 		func(ctx context.Context, in struct {
 			ID string `json:"spec_id"`
-			store.ArbRunOptions
+			model.ArbRunOptions
 		}) (record, error) {
-			out, err := s.DB.RunArb(ctx, in.ID, in.ArbRunOptions)
+			out, err := s.RunArb(ctx, in.ID, in.ArbRunOptions)
 			if err != nil {
 				return nil, err
 			}
@@ -227,8 +222,8 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			}
 			return record{"runs": out}, nil
 		})
-	add(server, "run_arbitrage_stress", "Replay changed costs, latency, recorded depth or order size against a finished baseline.", false, false,
-		func(ctx context.Context, in record) (record, error) {
+	addJSON(server, "run_arbitrage_stress", "Replay changed costs, latency, recorded depth or order size against a finished baseline. Pass spec_id and scenario.", false, false,
+		func(ctx context.Context, in json.RawMessage) (record, error) {
 			request, err := readInput[struct {
 				ID       string           `json:"spec_id"`
 				Scenario engine.ArbStress `json:"scenario"`
@@ -236,7 +231,7 @@ func registerArbitrage(server *sdk.Server, s workstation.Service) {
 			if err != nil {
 				return nil, err
 			}
-			out, err := s.DB.RunArbStress(ctx, request.ID, request.Scenario)
+			out, err := s.RunArbStress(ctx, request.ID, request.Scenario)
 			return record{"scenario": out.Scenario, "outcome": out.Outcome, "netPnlDelta": out.Delta}, err
 		})
 	add(server, "get_arbitrage_stress", "Read a baseline and its saved paired stress comparisons.", true, false,

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
 )
 
@@ -21,8 +21,8 @@ func TestPreviewConfirmationUpdatesSharedBalanceExactlyOnce(t *testing.T) {
 	btc := engine.Market{Exchange: "binance", Symbol: "BTC/USDT", Timeframe: "15m"}
 	eth := engine.Market{Exchange: "binance", Symbol: "ETH/USDT", Timeframe: "15m"}
 	d := decimal.RequireFromString
-	quote := func(m engine.Market, ask string, at time.Time) market.Quote {
-		return market.Quote{Market: m, Bid: d(ask).Sub(d("1")), Ask: d(ask), FetchedAt: at}
+	quote := func(m engine.Market, ask string, at time.Time) model.Quote {
+		return model.Quote{Market: m, Bid: d(ask).Sub(d("1")), Ask: d(ask), FetchedAt: at}
 	}
 	if _, err := db.CreatePreview(ctx, btc, "buy", d("1"), nil, quote(btc, "100", time.Now())); err == nil {
 		t.Fatal("a review implicitly opened an account")
@@ -34,7 +34,7 @@ func TestPreviewConfirmationUpdatesSharedBalanceExactlyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []market.Quote{
+	for _, q := range []model.Quote{
 		quote(eth, "90", time.Now()),
 		quote(btc, "101", time.Now()),
 		quote(btc, "99", time.Now().Add(-time.Minute)),
@@ -68,7 +68,7 @@ func TestPreviewConfirmationUpdatesSharedBalanceExactlyOnce(t *testing.T) {
 	protection := d("101")
 	q := quote(btc, "100", time.Now())
 	s, err := db.CreatePreview(ctx, btc, "sell", d("1"), &protection, q)
-	if !errors.Is(err, ErrPriceMoved) {
+	if !errors.Is(err, model.ErrPriceMoved) {
 		t.Fatalf("sell floor below public bid check missing: %v %+v", err, s)
 	}
 	second, err := db.CreatePreview(ctx, eth, "buy", d("1"), nil, quote(eth, "99", time.Now()))

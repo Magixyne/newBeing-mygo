@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
 )
 
@@ -226,16 +227,16 @@ func (c *Client) ContractQuote(ctx context.Context, i engine.Instrument) (engine
 	return q, nil
 }
 
-func (c *Client) ContractHistory(ctx context.Context, i engine.Instrument) (History, error) {
+func (c *Client) ContractHistory(ctx context.Context, i engine.Instrument) (model.History, error) {
 	if i.Kind == "option" {
-		return History{}, errors.New("public option candle history is unavailable")
+		return model.History{}, errors.New("public option candle history is unavailable")
 	}
 	end := time.Now()
 	var rows [][]json.RawMessage
 	if i.Venue == "okx" {
 		q := url.Values{"instId": {i.NativeID}, "bar": {"1H"}, "limit": {"150"}, "after": {strconv.FormatInt(end.UnixMilli(), 10)}}
 		if err := c.okx(ctx, "/market/candles", q, &rows); err != nil {
-			return History{}, err
+			return model.History{}, err
 		}
 	} else {
 		var raw struct {
@@ -246,26 +247,26 @@ func (c *Client) ContractHistory(ctx context.Context, i engine.Instrument) (Hist
 		q := url.Values{"instrument_name": {i.NativeID}, "resolution": {"60"},
 			"start_timestamp": {strconv.FormatInt(end.Add(-150*time.Hour).UnixMilli(), 10)}, "end_timestamp": {strconv.FormatInt(end.UnixMilli(), 10)}}
 		if err := c.deribit(ctx, "/get_tradingview_chart_data", q, &raw); err != nil {
-			return History{}, err
+			return model.History{}, err
 		}
 		n := len(raw.Ticks)
 		if raw.Status != "ok" || len(raw.Open) != n || len(raw.High) != n || len(raw.Low) != n || len(raw.Close) != n || len(raw.Volume) != n {
-			return History{}, errors.New("invalid or empty derivative candle history")
+			return model.History{}, errors.New("invalid or empty derivative candle history")
 		}
 		for k := range raw.Ticks {
 			line, err := json.Marshal([]any{raw.Ticks[k], raw.Open[k], raw.High[k], raw.Low[k], raw.Close[k], raw.Volume[k]})
 			if err != nil {
-				return History{}, err
+				return model.History{}, err
 			}
 			var row []json.RawMessage
 			if err := json.Unmarshal(line, &row); err != nil {
-				return History{}, err
+				return model.History{}, err
 			}
 			rows = append(rows, row)
 		}
 	}
 	bars, err := normalize(i.Venue, rows, time.Hour, end)
-	return History{Bars: bars, Source: i.Venue + " public REST"}, err
+	return model.History{Bars: bars, Source: i.Venue + " public REST"}, err
 }
 
 func (c *Client) Instrument(ctx context.Context, id string) (engine.Instrument, error) {

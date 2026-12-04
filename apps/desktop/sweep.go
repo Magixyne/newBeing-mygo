@@ -9,7 +9,8 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,7 +21,7 @@ type sweepView struct {
 	fixed                                             *engine.HoldoutResult
 	split                                             string
 	fixedDataset                                      string
-	history                                           []store.EvaluationSummary
+	history                                           []model.EvaluationSummary
 }
 
 func newSweepView() sweepView {
@@ -183,13 +184,13 @@ func (a *desktop) runSweep(r engine.Result) {
 		}
 		request := engine.HoldoutInput{DatasetID: r.DatasetID, StrategyID: r.StrategyID, Config: r.Assumptions, Candidates: candidates, Split: len(r.Equity) * n / 100}
 		a.work("Selecting on training data and testing the fixed holdout…", func(ctx context.Context) (commit, error) {
-			report, err := a.service.Evaluate(ctx, request)
+			report, err := api.Evaluate.Call(ctx, a.runtime, request)
 			return func() { a.sweep.fixed, a.sweep.fixedDataset = &report, r.DatasetID }, err
 		})
 		return
 	}
 	a.work("Running parameter sweep on frozen candles…", func(ctx context.Context) (commit, error) {
-		report, err := a.service.Sweep(ctx, r.Market, r.DatasetID, r.StrategyID, r.Parameters, r.Assumptions, input, 0)
+		report, err := api.RunSweep.Call(ctx, a.runtime, api.SweepRequest{ResultID: r.ResultID, Sweep: input})
 		return func() { a.sweep.result = &report }, err
 	})
 }
@@ -197,7 +198,7 @@ func (a *desktop) runSweep(r engine.Result) {
 func (a *desktop) evaluationHistory(c *ui.Context, r *engine.Result) {
 	button(c, "Load saved evaluations", false, a.busy, func() {
 		a.work("Reading saved evaluations…", func(ctx context.Context) (commit, error) {
-			rows, err := a.service.DB.EvaluationHistory(ctx, r.DatasetID, r.StrategyID)
+			rows, err := api.EvaluationHistory.Call(ctx, a.runtime, api.EvaluationQuery{DatasetID: r.DatasetID, Strategy: r.StrategyID})
 			return func() { a.sweep.history = rows }, err
 		})
 	})

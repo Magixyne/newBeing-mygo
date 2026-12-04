@@ -6,28 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
-type Preferences struct {
-	Language  string  `json:"language,omitempty"`
-	Inspector float32 `json:"inspectorWidth"`
-	Watchlist float32 `json:"watchlistWidth"`
-	Contrast  bool    `json:"alternateDirectionColors"`
-}
-
-func (s *Store) Preferences(ctx context.Context) (Preferences, error) {
-	p, err := decode[Preferences](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key='preferences'"))
+func (s *Store) Preferences(ctx context.Context) (model.Preferences, error) {
+	p, err := decode[model.Preferences](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key='preferences'"))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Preferences{Inspector: 310, Watchlist: 188}, nil
+		return model.Preferences{Inspector: 310, Watchlist: 188}, nil
 	}
 	return p, err
 }
-func (s *Store) SavePreferences(ctx context.Context, p Preferences) error {
+func (s *Store) SavePreferences(ctx context.Context, p model.Preferences) error {
 	if p.Language != "" && p.Language != "en" && p.Language != "zh-CN" {
 		return errors.New("unsupported interface language")
 	}
@@ -57,7 +49,7 @@ func readWatchlist(ctx context.Context, q queryer, exchange string) ([]string, e
 	return items, err
 }
 func (s *Store) Watchlist(ctx context.Context, exchange string) ([]string, error) {
-	if !slices.Contains(market.Exchanges, exchange) {
+	if !slices.Contains(model.Exchanges, exchange) {
 		return nil, errors.New("unsupported watchlist venue")
 	}
 	if err := s.LiveAllowed(ctx); err != nil {
@@ -71,7 +63,7 @@ func (s *Store) Watchlist(ctx context.Context, exchange string) ([]string, error
 }
 
 func (s *Store) EditWatchlist(ctx context.Context, exchange, pair, action string) ([]string, error) {
-	if err := market.Validate(engine.Market{Exchange: exchange, Symbol: pair, Timeframe: "15m"}); err != nil {
+	if err := model.ValidateMarket(engine.Market{Exchange: exchange, Symbol: pair, Timeframe: "15m"}); err != nil {
 		return nil, err
 	}
 	var items []string
@@ -119,40 +111,14 @@ func (s *Store) EditWatchlist(ctx context.Context, exchange, pair, action string
 	return items, err
 }
 
-func ExportWatchlist(exchange string, symbols []string) (string, error) {
-	if !slices.Contains(market.Exchanges, exchange) {
-		return "", errors.New("unsupported export venue")
-	}
-	prefix := strings.ToUpper(exchange)
-	if exchange == "coinbaseexchange" {
-		prefix = "COINBASE"
-	}
-	out := make([]string, 0, len(symbols))
-	for _, pair := range symbols {
-		if err := market.Validate(engine.Market{Exchange: exchange, Symbol: pair, Timeframe: "15m"}); err != nil {
-			return "", err
-		}
-		out = append(out, prefix+":"+strings.ReplaceAll(pair, "/", ""))
-	}
-	return strings.Join(out, ","), nil
-}
-
-type Navigation struct {
-	ID        string `json:"id"`
-	Workspace string `json:"workspace"`
-	ResultID  string `json:"resultId,omitempty"`
-	ReplayID  string `json:"replayId,omitempty"`
-	At        int64  `json:"requestedAt"`
-}
-
-func (s *Store) Navigation(ctx context.Context) (Navigation, error) {
-	n, err := decode[Navigation](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key='navigation'"))
+func (s *Store) Navigation(ctx context.Context) (model.Navigation, error) {
+	n, err := decode[model.Navigation](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key='navigation'"))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Navigation{}, nil
+		return model.Navigation{}, nil
 	}
 	return n, err
 }
-func (s *Store) RequestNavigation(ctx context.Context, n Navigation) (Navigation, error) {
+func (s *Store) RequestNavigation(ctx context.Context, n model.Navigation) (model.Navigation, error) {
 	if n.Workspace == "backtest" {
 		n.Workspace = "research"
 	}

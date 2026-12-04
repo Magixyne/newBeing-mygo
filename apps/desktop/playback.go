@@ -2,12 +2,11 @@ package main
 
 import (
 	"strings"
-
-	"github.com/egoist/mygo/ui"
 	"time"
 
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	mygo "github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 func (a *desktop) togglePlayback() {
@@ -51,7 +50,7 @@ func (a *desktop) scheduleStep() {
 				a.scheduleStep()
 				return
 			}
-			a.replayCommand(store.ReplayCommand{Action: "step"})
+			a.replayCommand(model.ReplayCommand{Action: "step"})
 			if a.invalidate != nil {
 				a.invalidate()
 			}
@@ -59,9 +58,9 @@ func (a *desktop) scheduleStep() {
 	})
 }
 
-func (a *desktop) replayJournalCommand(action string) store.ReplayCommand {
+func (a *desktop) replayJournalCommand(action string) model.ReplayCommand {
 	tags := strings.FieldsFunc(a.journalTags, func(r rune) bool { return r == ',' })
-	return store.ReplayCommand{Action: action, Notes: a.journalNotes, Tags: tags, SaveJournal: true}
+	return model.ReplayCommand{Action: action, Notes: a.journalNotes, Tags: tags, SaveJournal: true}
 }
 
 func (a *desktop) finishReplay() {
@@ -96,7 +95,7 @@ func (a *desktop) replayTransport(c *ui.Context) {
 		}
 		step := ui.Button(c, tr(c, "Step one bar")).Tooltip("F8").KeyShortcuts(0, ui.KeyF8).Disabled(a.busy || a.exhausted || a.playing)
 		if !step.IsDisabled() && (step.Clicked() || c.Shortcut(0, ui.KeyF8)) {
-			a.replayCommand(store.ReplayCommand{Action: "step"})
+			a.replayCommand(model.ReplayCommand{Action: "step"})
 		}
 		ui.Select(c, &a.playSpeed, []string{"0.5×", "1×", "2×", "4×"}).Width(75).Label(tr(c, "Replay speed")).Disabled(a.busy)
 		button(c, "End Replay", false, a.busy, a.finishReplay)

@@ -8,12 +8,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	"github.com/egoist/mygo/ui"
 )
 
 func (a *desktop) removePreview(id string) {
-	a.previews = slices.DeleteFunc(a.previews, func(item store.PaperPreview) bool { return item.ID == id })
+	a.previews = slices.DeleteFunc(a.previews, func(item model.PaperPreview) bool { return item.ID == id })
 	if a.ticketPreview != nil && a.ticketPreview.ID == id {
 		a.ticketPreview = nil
 	}
@@ -21,22 +22,19 @@ func (a *desktop) removePreview(id string) {
 
 func (a *desktop) discardPreview(id string) {
 	a.work("Discarding order review…", func(ctx context.Context) (commit, error) {
-		err := a.service.DB.DismissPreview(ctx, id)
+		_, err := api.DismissSpot.Call(ctx, a.runtime, api.ID{ID: id})
 		return func() { a.removePreview(id) }, err
 	})
 }
 
-func (a *desktop) executePreview(preview store.PaperPreview) {
+func (a *desktop) executePreview(preview model.PaperPreview) {
 	if a.frozen() || a.busy {
 		return
 	}
 	a.work("Checking price and available balance…", func(ctx context.Context) (commit, error) {
-		q, err := a.service.Feed.Quote(ctx, preview.Market)
-		if err != nil {
-			return nil, err
-		}
-		p, account, err := a.service.DB.ConfirmPreview(ctx, preview.ID, q)
-		if errors.Is(err, store.ErrPriceMoved) {
+		out, err := api.ConfirmSpot.Call(ctx, a.runtime, api.ID{ID: preview.ID})
+		p, account := out.Preview, out.Account
+		if errors.Is(err, model.ErrPriceMoved) {
 			return nil, errors.New("the price moved beyond your protection. Discard this review to request a new quote")
 		}
 		return func() {
@@ -56,7 +54,7 @@ func (a *desktop) executePreview(preview store.PaperPreview) {
 	})
 }
 
-func (a *desktop) previewCard(c *ui.Context, p store.PaperPreview) {
+func (a *desktop) previewCard(c *ui.Context, p model.PaperPreview) {
 	_, quote, _ := strings.Cut(p.Market.Symbol, "/")
 	protection := "Highest buy price"
 	if p.Side == "sell" {

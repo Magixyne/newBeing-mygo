@@ -11,54 +11,39 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
 )
 
 const maxRecordedEvents = 50_000
 
-type EventDatasetInfo struct {
-	ID      string `json:"datasetId"`
-	Events  int    `json:"events"`
-	StartAt int64  `json:"startAt"`
-	EndAt   int64  `json:"endAt"`
-}
-
-type OpportunityReport struct {
-	EventDatasetInfo
-	Provenance []string             `json:"provenance"`
-	Items      []engine.Opportunity `json:"items"`
-}
-
-type ArbDataset struct {
-	EventDatasetInfo
-	CreatedAt string              `json:"createdAt"`
-	Quality   engine.EventQuality `json:"quality"`
-}
-
-type PublishedRule struct {
-	Hash string                `json:"contentHash"`
-	Rule engine.InstrumentRule `json:"rule"`
-}
-
-func (s *Store) SaveArbEvidence(ctx context.Context, events []engine.MarketEvent, rules []engine.InstrumentRule) (ArbDataset, error) {
+func (s *Store) SaveArbEvidence(ctx context.Context, events []engine.MarketEvent, rules []engine.InstrumentRule) (model.ArbDataset, error) {
 	if len(events) == 0 || len(events) > maxRecordedEvents {
-		return ArbDataset{}, errors.New("invalid event dataset size")
+		return model.ArbDataset{}, errors.New("invalid event dataset size")
 	}
 	for _, event := range events {
 		if err := boundEventDecimals(event.Payload); err != nil {
-			return ArbDataset{}, err
+			return model.ArbDataset{}, err
 		}
 	}
 	payload, err := json.Marshal(events)
 	if err != nil {
-		return ArbDataset{}, err
+		return model.ArbDataset{}, err
 	}
 	if len(payload) > 64<<20 {
-		return ArbDataset{}, errors.New("event dataset exceeds 64 MiB")
+		return model.ArbDataset{}, errors.New("event dataset exceeds 64 MiB")
 	}
 	id := datasetID(payload)
-	meta := ArbDataset{EventDatasetInfo: EventDatasetInfo{id, len(events), events[0].ObservedAt, events[len(events)-1].ObservedAt},
-		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Quality: engine.InspectArbEvents(events)}
+	meta := model.ArbDataset{
+		EventDatasetInfo: model.EventDatasetInfo{
+			ID:      id,
+			Events:  len(events),
+			StartAt: events[0].ObservedAt,
+			EndAt:   events[len(events)-1].ObservedAt,
+		},
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Quality:   engine.InspectArbEvents(events),
+	}
 	err = s.write(ctx, func(tx *sql.Tx) error {
 		if err := liveAllowed(ctx, tx); err != nil {
 			return err
@@ -68,7 +53,7 @@ func (s *Store) SaveArbEvidence(ctx context.Context, events []engine.MarketEvent
 				return err
 			}
 		}
-		existing, err := decode[ArbDataset](tx.QueryRowContext(ctx, "SELECT metadata FROM desktop_arb_datasets WHERE id=?", id))
+		existing, err := decode[model.ArbDataset](tx.QueryRowContext(ctx, "SELECT metadata FROM desktop_arb_datasets WHERE id=?", id))
 		if err == nil {
 			meta = existing
 			return nil
@@ -111,8 +96,8 @@ func boundEventDecimals(p engine.EventPayload) error {
 	return nil
 }
 
-func (s *Store) PublishArbRule(ctx context.Context, r engine.InstrumentRule) (PublishedRule, error) {
-	var out PublishedRule
+func (s *Store) PublishArbRule(ctx context.Context, r engine.InstrumentRule) (model.PublishedRule, error) {
+	var out model.PublishedRule
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		if err := liveAllowed(ctx, tx); err != nil {
 			return err
@@ -124,9 +109,9 @@ func (s *Store) PublishArbRule(ctx context.Context, r engine.InstrumentRule) (Pu
 	return out, err
 }
 
-func putRule(ctx context.Context, tx *sql.Tx, r engine.InstrumentRule) (PublishedRule, error) {
+func putRule(ctx context.Context, tx *sql.Tx, r engine.InstrumentRule) (model.PublishedRule, error) {
 	if err := engine.ValidateInstrument(r); err != nil {
-		return PublishedRule{}, err
+		return model.PublishedRule{}, err
 	}
 	if r.Version == 0 {
 		prior, err := decode[engine.InstrumentRule](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_arb_rules WHERE instrument=? ORDER BY version DESC LIMIT 1", r.Key))
@@ -138,25 +123,25 @@ func putRule(ctx context.Context, tx *sql.Tx, r engine.InstrumentRule) (Publishe
 			candidate.Source, candidate.EffectiveAt = prior.Source, prior.EffectiveAt
 			candidateRaw, err := json.Marshal(candidate)
 			if err != nil {
-				return PublishedRule{}, err
+				return model.PublishedRule{}, err
 			}
 			priorRaw, err := json.Marshal(prior)
 			if err != nil {
-				return PublishedRule{}, err
+				return model.PublishedRule{}, err
 			}
 			if datasetID(candidateRaw) == datasetID(priorRaw) {
-				return PublishedRule{datasetID(priorRaw), prior}, nil
+				return model.PublishedRule{Hash: datasetID(priorRaw), Rule: prior}, nil
 			}
 			r.Version++
 		case errors.Is(err, sql.ErrNoRows):
 			r.Version = 1
 		default:
-			return PublishedRule{}, err
+			return model.PublishedRule{}, err
 		}
 	}
 	raw, err := json.Marshal(r)
 	if err != nil {
-		return PublishedRule{}, err
+		return model.PublishedRule{}, err
 	}
 	hash := datasetID(raw)
 	var existing string
@@ -164,19 +149,19 @@ func putRule(ctx context.Context, tx *sql.Tx, r engine.InstrumentRule) (Publishe
 	switch {
 	case err == nil:
 		if existing != hash {
-			return PublishedRule{}, errors.New("instrument rule version is immutable")
+			return model.PublishedRule{}, errors.New("instrument rule version is immutable")
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err = tx.ExecContext(ctx, "INSERT INTO desktop_arb_rules VALUES (?,?,?,?)", hash, r.Key, r.Version, raw); err != nil {
-			return PublishedRule{}, err
+			return model.PublishedRule{}, err
 		}
 	default:
-		return PublishedRule{}, err
+		return model.PublishedRule{}, err
 	}
-	return PublishedRule{hash, r}, nil
+	return model.PublishedRule{Hash: hash, Rule: r}, nil
 }
 
-func (s *Store) ArbRules(ctx context.Context, key string) ([]PublishedRule, error) {
+func (s *Store) ArbRules(ctx context.Context, key string) ([]model.PublishedRule, error) {
 	if err := s.LiveAllowed(ctx); err != nil {
 		return nil, err
 	}
@@ -191,15 +176,15 @@ type rowsQuery interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func arbRules(ctx context.Context, q rowsQuery, key string) ([]PublishedRule, error) {
+func arbRules(ctx context.Context, q rowsQuery, key string) ([]model.PublishedRule, error) {
 	rows, err := q.QueryContext(ctx, `SELECT hash,payload FROM desktop_arb_rules WHERE (?='' OR instrument=?) ORDER BY instrument,version DESC`, key, key)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []PublishedRule{}
+	out := []model.PublishedRule{}
 	for rows.Next() {
-		var r PublishedRule
+		var r model.PublishedRule
 		var payload []byte
 		if err := rows.Scan(&r.Hash, &payload); err != nil {
 			return nil, err
@@ -215,13 +200,13 @@ func arbRules(ctx context.Context, q rowsQuery, key string) ([]PublishedRule, er
 	return out, rows.Err()
 }
 
-func (s *Store) ArbDatasets(ctx context.Context) ([]ArbDataset, error) {
-	return readLocalList[ArbDataset](ctx, s, `SELECT metadata FROM desktop_arb_datasets ORDER BY created_at DESC LIMIT 100`)
+func (s *Store) ArbDatasets(ctx context.Context) ([]model.ArbDataset, error) {
+	return readLocalList[model.ArbDataset](ctx, s, `SELECT metadata FROM desktop_arb_datasets ORDER BY created_at DESC LIMIT 100`)
 }
 
-func (s *Store) ArbDataset(ctx context.Context, id string) (ArbDataset, []engine.MarketEvent, error) {
+func (s *Store) ArbDataset(ctx context.Context, id string) (model.ArbDataset, []engine.MarketEvent, error) {
 	if err := s.LiveAllowed(ctx); err != nil {
-		return ArbDataset{}, nil, err
+		return model.ArbDataset{}, nil, err
 	}
 	meta, events, err := readArbDataset(ctx, s.db, id)
 	if err != nil {
@@ -230,12 +215,12 @@ func (s *Store) ArbDataset(ctx context.Context, id string) (ArbDataset, []engine
 	return meta, events, s.LiveAllowed(ctx)
 }
 
-func readArbDataset(ctx context.Context, q queryer, id string) (ArbDataset, []engine.MarketEvent, error) {
+func readArbDataset(ctx context.Context, q queryer, id string) (model.ArbDataset, []engine.MarketEvent, error) {
 	var raw, payload []byte
 	if err := q.QueryRowContext(ctx, "SELECT metadata,events FROM desktop_arb_datasets WHERE id=?", id).Scan(&raw, &payload); err != nil {
-		return ArbDataset{}, nil, err
+		return model.ArbDataset{}, nil, err
 	}
-	var meta ArbDataset
+	var meta model.ArbDataset
 	var events []engine.MarketEvent
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return meta, nil, err
@@ -280,19 +265,19 @@ func readLocalList[T any](ctx context.Context, s *Store, query string, args ...a
 	return items, s.LiveAllowed(ctx)
 }
 
-func (s *Store) RecordedOpportunities(ctx context.Context, id string, buy, sell *decimal.Decimal) (OpportunityReport, error) {
+func (s *Store) RecordedOpportunities(ctx context.Context, id string, buy, sell *decimal.Decimal) (model.OpportunityReport, error) {
 	meta, events, err := s.ArbDataset(ctx, id)
 	if err != nil {
-		return OpportunityReport{}, err
+		return model.OpportunityReport{}, err
 	}
 	if !meta.Quality.Usable {
-		return OpportunityReport{}, errors.New("recorded event dataset failed quality checks")
+		return model.OpportunityReport{}, errors.New("recorded event dataset failed quality checks")
 	}
 	rules := []engine.InstrumentRule{}
 	for _, key := range meta.Quality.Instruments {
 		records, err := s.ArbRules(ctx, key)
 		if err != nil {
-			return OpportunityReport{}, err
+			return model.OpportunityReport{}, err
 		}
 		for _, rec := range records {
 			rules = append(rules, rec.Rule)
@@ -300,9 +285,11 @@ func (s *Store) RecordedOpportunities(ctx context.Context, id string, buy, sell 
 	}
 	ops, err := engine.RecordedOpportunities(events, rules, buy, sell)
 	if err != nil {
-		return OpportunityReport{}, err
+		return model.OpportunityReport{}, err
 	}
-	return OpportunityReport{meta.EventDatasetInfo, meta.Quality.Provenance, ops}, s.LiveAllowed(ctx)
+	return model.OpportunityReport{
+		EventDatasetInfo: meta.EventDatasetInfo, Provenance: meta.Quality.Provenance, Items: ops,
+	}, s.LiveAllowed(ctx)
 }
 
 // DecodeArbEvidence accepts the portable capture envelope and bounds the input
@@ -312,11 +299,19 @@ func DecodeArbEvidence(r io.Reader) ([]engine.MarketEvent, []engine.InstrumentRu
 		Events []engine.MarketEvent    `json:"events"`
 		Rules  []engine.InstrumentRule `json:"instruments"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r, (64<<20)+1))
+	limited := &io.LimitedReader{R: r, N: (64 << 20) + 1}
+	dec := json.NewDecoder(limited)
 	if err := dec.Decode(&data); err != nil {
+		if limited.N == 0 {
+			return nil, nil, errors.New("recorded event JSON exceeds 64 MiB")
+		}
 		return nil, nil, err
 	}
-	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+	err := dec.Decode(new(json.RawMessage))
+	if limited.N == 0 {
+		return nil, nil, errors.New("recorded event JSON exceeds 64 MiB")
+	}
+	if !errors.Is(err, io.EOF) {
 		return nil, nil, errors.New("trailing data after event document")
 	}
 	if len(data.Events) == 0 || len(data.Rules) > 2000 {
@@ -325,6 +320,6 @@ func DecodeArbEvidence(r io.Reader) ([]engine.MarketEvent, []engine.InstrumentRu
 	return data.Events, data.Rules, nil
 }
 
-func hasArbProvenance(meta ArbDataset, source string) bool {
+func hasArbProvenance(meta model.ArbDataset, source string) bool {
 	return meta.Quality.Usable && slices.Contains(meta.Quality.Provenance, source)
 }

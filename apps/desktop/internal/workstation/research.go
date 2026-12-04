@@ -6,19 +6,19 @@ import (
 	"reflect"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
 func (s Service) Sweep(ctx context.Context, m engine.Market, datasetID, strategy string, params engine.Parameters, config engine.Config, input engine.SweepInput, count int) (engine.SweepResult, error) {
-	return s.SweepWindow(ctx, m, strategy, params, config, input, CandleWindow{Count: count, DatasetID: datasetID})
+	return s.SweepWindow(ctx, m, strategy, params, config, input, model.CandleWindow{Count: count, DatasetID: datasetID})
 }
 
-func (s Service) SweepWindow(ctx context.Context, m engine.Market, strategy string, params engine.Parameters, config engine.Config, input engine.SweepInput, w CandleWindow) (engine.SweepResult, error) {
+func (s Service) SweepWindow(ctx context.Context, m engine.Market, strategy string, params engine.Parameters, config engine.Config, input engine.SweepInput, w model.CandleWindow) (engine.SweepResult, error) {
 	data, err := s.ResearchHistory(ctx, m, w)
 	if err != nil {
 		return engine.SweepResult{}, err
 	}
-	if err := engine.ValidateHistory(data.History.Bars, market.Interval(m.Timeframe).Milliseconds()); err != nil {
+	if err := engine.ValidateHistory(data.History.Bars, model.Interval(m.Timeframe).Milliseconds()); err != nil {
 		return engine.SweepResult{}, err
 	}
 	result, err := engine.Sweep(ctx, m, data.History.Bars, strategy, params, config, input)
@@ -52,7 +52,7 @@ func (s Service) Evaluate(ctx context.Context, input engine.HoldoutInput) (engin
 	if err != nil {
 		return engine.HoldoutResult{}, err
 	}
-	out, err := engine.EvaluateHoldout(ctx, data.Market, data.History.Bars, market.Interval(data.Timeframe).Milliseconds(), input)
+	out, err := engine.EvaluateHoldout(ctx, data.Market, data.History.Bars, model.Interval(data.Timeframe).Milliseconds(), input)
 	if err != nil {
 		return out, err
 	}

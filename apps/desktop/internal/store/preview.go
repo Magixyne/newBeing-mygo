@@ -9,28 +9,11 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
 )
 
-type PaperPreview struct {
-	ID         string          `json:"id"`
-	Market     engine.Market   `json:"market"`
-	Side       string          `json:"side"`
-	Quantity   decimal.Decimal `json:"quantity"`
-	Price      decimal.Decimal `json:"referencePrice"`
-	Protection decimal.Decimal `json:"priceProtection"`
-	Notional   decimal.Decimal `json:"estimatedNotional"`
-	Fee        decimal.Decimal `json:"estimatedFee"`
-	Status     string          `json:"status"`
-	Created    int64           `json:"createdAt"`
-	Expires    int64           `json:"expiresAt"`
-	Fill       *engine.Fill    `json:"fill,omitempty"`
-}
-
-var ErrPriceMoved = errors.New("the public quote is outside your price protection")
-
-func (d PaperPreview) price(q market.Quote, now time.Time) (decimal.Decimal, error) {
+func previewPrice(d *model.PaperPreview, q model.Quote, now time.Time) (decimal.Decimal, error) {
 	if q.Market != d.Market {
 		return decimal.Zero, errors.New("quote does not belong to the preview market")
 	}
@@ -44,9 +27,9 @@ func (d PaperPreview) price(q market.Quote, now time.Time) (decimal.Decimal, err
 	return q.Bid, nil
 }
 
-func (d PaperPreview) simulate(a *engine.SpotAccount, price decimal.Decimal, at int64) (engine.Fill, error) {
+func simulatePreview(d *model.PaperPreview, a *engine.SpotAccount, price decimal.Decimal, at int64) (engine.Fill, error) {
 	if d.Side == "buy" && price.GreaterThan(d.Protection) || d.Side == "sell" && price.LessThan(d.Protection) {
-		return engine.Fill{}, ErrPriceMoved
+		return engine.Fill{}, model.ErrPriceMoved
 	}
 	_, _, err := a.Reserve(engine.SpotIntent{ID: d.ID, Symbol: d.Market.Symbol, Side: d.Side, Quantity: d.Quantity, Protection: d.Protection}, at)
 	if err != nil {
@@ -62,16 +45,16 @@ func (d PaperPreview) simulate(a *engine.SpotAccount, price decimal.Decimal, at 
 	return *order.Fill, nil
 }
 
-func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string, quantity decimal.Decimal, protection *decimal.Decimal, q market.Quote) (PaperPreview, error) {
-	if err := market.Validate(m); err != nil {
-		return PaperPreview{}, err
+func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string, quantity decimal.Decimal, protection *decimal.Decimal, q model.Quote) (model.PaperPreview, error) {
+	if err := model.ValidateMarket(m); err != nil {
+		return model.PaperPreview{}, err
 	}
 	if side != "buy" && side != "sell" || quantity.Sign() <= 0 || quantity.Exponent() < -24 || quantity.Exponent() > 24 ||
 		quantity.GreaterThan(decimal.NewFromInt(1_000_000)) {
-		return PaperPreview{}, errors.New("invalid Paper order quantity or side")
+		return model.PaperPreview{}, errors.New("invalid Paper order quantity or side")
 	}
 	now := time.Now()
-	d := PaperPreview{ID: newID(), Market: m, Side: side, Quantity: quantity, Created: now.UnixMilli(), Expires: now.Add(5 * time.Minute).UnixMilli(), Status: "prepared"}
+	d := model.PaperPreview{ID: newID(), Market: m, Side: side, Quantity: quantity, Created: now.UnixMilli(), Expires: now.Add(5 * time.Minute).UnixMilli(), Status: "prepared"}
 	_, settle, _ := strings.Cut(m.Symbol, "/")
 	id, err := sharedID(m.Exchange, settle)
 	if err != nil {
@@ -81,7 +64,7 @@ func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string,
 		if err := liveAllowed(ctx, tx); err != nil {
 			return err
 		}
-		price, err := d.price(q, time.Now())
+		price, err := previewPrice(&d, q, time.Now())
 		if err != nil {
 			return err
 		}
@@ -93,7 +76,7 @@ func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string,
 		if err != nil {
 			return err
 		}
-		fill, err := d.simulate(&a, price, now.UnixMilli())
+		fill, err := simulatePreview(&d, &a, price, now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -108,19 +91,19 @@ func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string,
 	return d, err
 }
 
-func (s *Store) Previews(ctx context.Context) ([]PaperPreview, error) {
-	return readLocalList[PaperPreview](ctx, s, "SELECT payload FROM desktop_previews WHERE json_extract(payload,'$.status')='prepared' AND json_extract(payload,'$.expiresAt')>? ORDER BY created_at DESC,id DESC LIMIT 30", time.Now().UnixMilli())
+func (s *Store) Previews(ctx context.Context) ([]model.PaperPreview, error) {
+	return readLocalList[model.PaperPreview](ctx, s, "SELECT payload FROM desktop_previews WHERE json_extract(payload,'$.status')='prepared' AND json_extract(payload,'$.expiresAt')>? ORDER BY created_at DESC,id DESC LIMIT 30", time.Now().UnixMilli())
 }
 
-func (s *Store) ConfirmPreview(ctx context.Context, id string, quote market.Quote) (PaperPreview, engine.SpotAccount, error) {
-	var d PaperPreview
+func (s *Store) ConfirmPreview(ctx context.Context, id string, quote model.Quote) (model.PaperPreview, engine.SpotAccount, error) {
+	var d model.PaperPreview
 	var account engine.SpotAccount
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		if err := liveAllowed(ctx, tx); err != nil {
 			return err
 		}
 		var err error
-		d, err = decode[PaperPreview](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_previews WHERE id=?", id))
+		d, err = decode[model.PaperPreview](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_previews WHERE id=?", id))
 		if err != nil {
 			return err
 		}
@@ -140,11 +123,11 @@ func (s *Store) ConfirmPreview(ctx context.Context, id string, quote market.Quot
 		if d.Status != "prepared" || now.UnixMilli() >= d.Expires {
 			return errors.New("this order review is no longer active")
 		}
-		price, err := d.price(quote, now)
+		price, err := previewPrice(&d, quote, now)
 		if err != nil {
 			return err
 		}
-		fill, err := d.simulate(&account, price, now.UnixMilli())
+		fill, err := simulatePreview(&d, &account, price, now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -162,7 +145,7 @@ func (s *Store) DismissPreview(ctx context.Context, id string) error {
 		if err := liveAllowed(ctx, tx); err != nil {
 			return err
 		}
-		d, err := decode[PaperPreview](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_previews WHERE id=?", id))
+		d, err := decode[model.PaperPreview](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_previews WHERE id=?", id))
 		if err != nil || d.Status != "prepared" {
 			return err
 		}
@@ -171,7 +154,7 @@ func (s *Store) DismissPreview(ctx context.Context, id string) error {
 	})
 }
 
-func writePreview(ctx context.Context, tx *sql.Tx, p PaperPreview) error {
+func writePreview(ctx context.Context, tx *sql.Tx, p model.PaperPreview) error {
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return err

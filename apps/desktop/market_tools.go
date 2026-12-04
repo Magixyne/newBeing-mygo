@@ -8,7 +8,8 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -19,7 +20,7 @@ type marketTools struct {
 	results            ui.ListState
 	depthMarket        engine.Market
 	depth              engine.EventPayload
-	trades             []market.TradePrint
+	trades             []model.TradePrint
 	bookAt             time.Time
 }
 
@@ -60,19 +61,7 @@ func (a *desktop) marketSearch(c *ui.Context) {
 func (a *desktop) searchMarket() {
 	venue, query := a.exchange, a.marketTools.query
 	a.work("Searching "+venue+" products…", func(ctx context.Context) (commit, error) {
-		feed, ok := a.service.Feed.(interface {
-			SearchSpot(context.Context, string, string) ([]string, error)
-		})
-		if !ok {
-			return nil, errors.New("market discovery unavailable")
-		}
-		if err := a.service.DB.LiveAllowed(ctx); err != nil {
-			return nil, err
-		}
-		results, err := feed.SearchSpot(ctx, venue, query)
-		if err == nil {
-			err = a.service.DB.LiveAllowed(ctx)
-		}
+		results, err := api.SearchMarket.Call(ctx, a.runtime, api.MarketSearch{Exchange: venue, Query: query})
 		return func() {
 			a.marketTools.searchVenue, a.marketTools.found = venue, results
 			a.marketTools.results = ui.ListState{}
@@ -87,28 +76,16 @@ func (a *desktop) loadDepth() {
 		return
 	}
 	a.work("Reading public order book and trades…", func(ctx context.Context) (commit, error) {
-		feed, ok := a.service.Feed.(interface {
-			SpotDepth(context.Context, engine.Market) (engine.EventPayload, error)
-			RecentTrades(context.Context, engine.Market) ([]market.TradePrint, error)
-		})
-		if !ok {
-			return nil, errors.New("market depth unavailable")
-		}
-		if err := a.service.DB.LiveAllowed(ctx); err != nil {
-			return nil, err
-		}
-		depth, depthErr := feed.SpotDepth(ctx, m)
-		stamp := time.Now()
-		trades, tradeErr := feed.RecentTrades(ctx, m)
-		if err := a.service.DB.LiveAllowed(ctx); err != nil {
+		view, err := api.Depth.Call(ctx, a.runtime, m)
+		if err != nil {
 			return nil, err
 		}
 		return func() {
 			v := &a.marketTools
 			v.depthMarket = m
-			v.depth, v.trades, v.bookAt = depth, trades, stamp
-			if err := errors.Join(depthErr, tradeErr); err != nil {
-				a.setError(err)
+			v.depth, v.trades, v.bookAt = view.Book, view.Trades, view.ReceivedAt
+			if len(view.Warnings) != 0 {
+				a.setError(errors.New(strings.Join(view.Warnings, " · ")))
 			}
 		}, nil
 	})

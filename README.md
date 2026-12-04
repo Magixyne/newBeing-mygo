@@ -1,33 +1,34 @@
 # newBeing
 
-newBeing is a local trading research workstation. One Go executable provides the native desktop and local stdio MCP server. All order execution is simulated.
+newBeing is a Go workstation for Alpha and arbitrage research. `newbeing` is the native GUI. `newbeing-runtime` owns market data, research execution and SQLite, and can run with a CLI, stdio MCP, or as a local service. All order execution is simulated.
 
 ## Build and launch
 
-Install Go 1.27.3. On Linux, run from a graphical session with GTK 3 installed.
+Build with Go 1.27.3. The Linux GUI requires GTK 3 and a graphical session. The standalone runtime can run headlessly.
 
 ```sh
 mkdir -p dist
 go -C apps/desktop build -mod=readonly -trimpath -o ../../dist/newbeing .
+go -C apps/desktop build -mod=readonly -trimpath -o ../../dist/newbeing-runtime ./cmd/newbeing-runtime
 ./dist/newbeing
 ```
 
-On Windows, add `.exe` to the output filename.
+On Windows, add `.exe` to both output filenames. Keep the executables next to each other so the GUI can start and stop its local runtime. A fresh GUI session opens **Research → AlphaLab**.
 
 - **Markets** shows public candles, quotes, order books and recent trades. Press Enter to apply a pair. Use **Research these candles** to carry the exact chart sample into a backtest.
-- **Research** saves the data, parameters and assumptions for each run. Compare results on the same frozen sample or evaluate a fixed holdout or walk-forward split.
+- **Research** saves the data, parameters and assumptions for each run. Compare results on the same frozen sample or evaluate a fixed holdout or walk-forward split. **AlphaLab** runs cross-asset expressions on frozen daily panels and screens candidates for a local factor pool.
 - **Replay** freezes historical data and reveals completed bars one at a time. Playback and single-step controls stay visible across layouts.
 - **Derivatives** discovers public OKX and Deribit instruments and simulates protected orders against fresh quotes.
 - **Arbitrage** captures or imports recorded evidence, freezes an experiment, and compares baseline and stressed runs. The experiment form exposes quantities, capital and costs, with JSON available for advanced inputs.
 - **Accounts** shows spot and derivative balances and orders waiting for review. Spot cash is shared by venue and settlement currency. An order affects the account only after confirmation.
 
-## Data and MCP
+## Headless research and MCP
 
-The default data file is `newbeing-v2.sqlite` inside `newBeing` in your OS configuration directory. Use `NEWBEING_DATA_DIR` to select a different directory. The v2 application starts with a fresh database.
+`newbeing-runtime tools alpha` and `newbeing-runtime tools arbitrage` show available tools and their input schemas. Run a tool with `newbeing-runtime call TOOL input.json` or import raw evidence with `newbeing-runtime import alpha|arbitrage FILE`. The runtime uses `newbeing-v2.sqlite` in `newBeing` under the OS configuration directory by default. Set `NEWBEING_DATA_DIR` to choose a directory.
 
-Configure your MCP client to run the binary with the argument `mcp`. Give the MCP client the same data directory as the desktop. MCP can prepare spot Paper orders for review under **Accounts**.
+For AI clients, use `newbeing-runtime mcp` for stdio or the authenticated `/mcp` endpoint of `newbeing-runtime serve`. The GUI and CLI can connect to the same daemon over loopback or an SSH port forward.
 
-[Desktop controls, dependency pin and MCP details](apps/desktop/README.md)
+[Desktop controls, headless deployment, CLI and MCP details](apps/desktop/README.md)
 
 ## Checks
 

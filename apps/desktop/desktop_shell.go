@@ -5,7 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -73,7 +74,7 @@ func (a *desktop) settings(c *ui.Context) {
 			button(c, "Save settings", true, a.busy, func() {
 				p := a.prefs
 				a.work("Saving preferences…", func(ctx context.Context) (commit, error) {
-					err := a.service.DB.SavePreferences(ctx, p)
+					_, err := api.SavePreferences.Call(ctx, a.runtime, p)
 					return func() { a.settingsOpen = false }, err
 				})
 			})
@@ -160,6 +161,9 @@ func (a *desktop) workspaceLayout(c *ui.Context, width float32) {
 		}
 		if a.tab == research {
 			tabs[1] = "Backtest setup"
+			if a.alpha.mode == alphaResearchMode {
+				tabs[1] = "AlphaLab setup"
+			}
 		}
 		for i := range tabs {
 			tabs[i] = tr(c, tabs[i])
@@ -226,28 +230,47 @@ func (a *desktop) menu() *mygo.Menu {
 	})
 }
 
-func (a *desktop) pollNavigation() {
+func (a *desktop) pollRuntime() {
 	if a.ctx.Err() != nil {
 		return
 	}
 	time.AfterFunc(1200*time.Millisecond, func() {
 		ctx, stop := context.WithTimeout(a.ctx, 700*time.Millisecond)
 		defer stop()
-		n, err := a.service.DB.Navigation(ctx)
-		if err == nil && n.ID != "" {
+		activity, err := api.Activity.Call(ctx, a.runtime, api.Empty{})
+		if err == nil {
 			mygo.RunOnMain(func() {
-				if a.busy || n.ID == a.navigationSeen {
+				if a.busy || a.ctx.Err() != nil {
+					return
+				}
+				if a.replayChanged(activity) {
+					a.work("Syncing Replay…", func(ctx context.Context) (commit, error) {
+						view, err := api.Workspace.Call(ctx, a.runtime, api.Empty{})
+						return func() { a.syncReplay(view.Replay) }, err
+					})
+					a.feedback(a.status, nil)
+					return
+				}
+				n := activity.Navigation
+				if n.ID == "" || n.ID == a.navigationSeen || a.frozen() {
 					return
 				}
 				a.navigationSeen = n.ID
 				a.applyNavigation(n)
 			})
 		}
-		a.pollNavigation()
+		a.pollRuntime()
 	})
 }
 
-func (a *desktop) applyNavigation(n store.Navigation) {
+func (a *desktop) replayChanged(activity model.WorkspaceActivity) bool {
+	if activity.ReplayID == "" {
+		return a.frozen()
+	}
+	return !a.frozen() || a.replay.ID != activity.ReplayID || a.replay.Revision != activity.ReplayRevision
+}
+
+func (a *desktop) applyNavigation(n model.Navigation) {
 	if a.frozen() {
 		return
 	}
@@ -262,13 +285,14 @@ func (a *desktop) applyNavigation(n store.Navigation) {
 		return
 	}
 	a.work("Opening saved research…", func(ctx context.Context) (commit, error) {
-		r, err := a.service.DB.Result(ctx, n.ResultID)
+		r, err := api.BacktestResult.Call(ctx, a.runtime, api.ID{ID: n.ResultID})
 		if err != nil {
 			return nil, err
 		}
-		items, err := a.service.DB.Results(ctx)
+		items, err := api.Backtests.Call(ctx, a.runtime, api.Empty{})
 		return func() {
 			a.tab, a.results, a.compactPane = research, items, 0
+			a.alpha.mode = 0
 			a.selectResult(r)
 		}, err
 	})

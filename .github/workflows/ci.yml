@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  desktop:
+  workstation:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -26,4 +26,12 @@ jobs:
       - run: go mod verify
       - run: go vet -mod=readonly ./...
       - run: go test -mod=readonly -race ./...
+      - name: Verify process dependency boundaries
+        run: |
+          go list -mod=readonly -deps . > /tmp/newbeing-gui-deps
+          go list -mod=readonly -deps ./cmd/newbeing-runtime > /tmp/newbeing-runtime-deps
+          test -z "$(grep -E 'modernc.org/sqlite|/internal/(market|store|workstation|mcp|runtimehost)$' /tmp/newbeing-gui-deps)"
+          test -z "$(grep -E 'github.com/egoist/mygo' /tmp/newbeing-runtime-deps)"
       - run: go build -mod=readonly -trimpath -o /tmp/newbeing .
+      - run: go build -mod=readonly -trimpath -o /tmp/newbeing-runtime ./cmd/newbeing-runtime
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o /tmp/newbeing-runtime-arm64 ./cmd/newbeing-runtime

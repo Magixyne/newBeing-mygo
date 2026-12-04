@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +14,8 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
-	"github.com/SwufeFox/newBeing/desktop/internal/workstation"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/shopspring/decimal"
@@ -27,25 +26,22 @@ type opportunityView struct {
 	form                      experimentForm
 	selected, buyFee, sellFee string
 	derivative, duration      string
-	datasets                  []store.ArbDataset
-	report                    *store.OpportunityReport
+	datasets                  []model.ArbDataset
+	report                    *model.OpportunityReport
 	specs                     []engine.ArbSpec
 	specID, draft             string
 	mode                      string
-	run                       *store.ArbRun
-	fills                     store.ArbFillPage
-	comparison                *store.ArbComparison
+	run                       *model.ArbRun
+	fills                     model.ArbFillPage
+	comparison                *model.ArbComparison
 	fillOffset                int
 	fillTable                 ui.ListState
 }
 
 func (a *desktop) refreshArbitrage() {
 	a.work("Loading local evidence…", func(ctx context.Context) (commit, error) {
-		datasets, err := a.service.DB.ArbDatasets(ctx)
-		if err != nil {
-			return nil, err
-		}
-		specs, err := a.service.DB.ArbSpecs(ctx)
+		lab, err := api.ArbitrageLab.Call(ctx, a.runtime, api.Empty{})
+		datasets, specs := lab.Datasets, lab.Specs
 		return func() {
 			v := &a.opportunities
 			v.datasets, v.specs = datasets, specs
@@ -70,9 +66,9 @@ func (a *desktop) captureArbitrage() {
 		return
 	}
 	m := a.selection()
-	input := workstation.CaptureInput{Spot: &m, Derivative: strings.TrimSpace(v.derivative), DurationMS: dur * 1000}
+	input := model.CaptureInput{Spot: &m, Derivative: strings.TrimSpace(v.derivative), DurationMS: dur * 1000}
 	a.work("Recording public event evidence…", func(ctx context.Context) (commit, error) {
-		out, err := a.service.Capture(ctx, input)
+		out, err := api.CaptureArbitrage.Call(ctx, a.runtime, input)
 		return func() {
 			x := &a.opportunities
 			x.datasets = prependDataset(x.datasets, out.Dataset)
@@ -86,8 +82,8 @@ func (a *desktop) captureArbitrage() {
 	})
 }
 
-func prependDataset(list []store.ArbDataset, d store.ArbDataset) []store.ArbDataset {
-	return append([]store.ArbDataset{d}, slices.DeleteFunc(slices.Clone(list), func(item store.ArbDataset) bool { return item.ID == d.ID })...)
+func prependDataset(list []model.ArbDataset, d model.ArbDataset) []model.ArbDataset {
+	return append([]model.ArbDataset{d}, slices.DeleteFunc(list, func(item model.ArbDataset) bool { return item.ID == d.ID })...)
 }
 
 func (a *desktop) importEvidenceFile() {
@@ -106,17 +102,13 @@ func (a *desktop) importEvidenceFile() {
 }
 
 func (a *desktop) importPath(path string) {
-	a.work("Importing recorded event file…", func(ctx context.Context) (commit, error) {
+	a.workFor("Importing recorded event file…", 2*time.Minute, func(ctx context.Context) (commit, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
-		events, rules, err := store.DecodeArbEvidence(f)
-		if err != nil {
-			return nil, err
-		}
-		meta, err := a.service.DB.SaveArbEvidence(ctx, events, rules)
+		meta, err := api.ImportArbitrage.Call(ctx, a.runtime, f)
 		return func() {
 			v := &a.opportunities
 			v.datasets = prependDataset(v.datasets, meta)
@@ -137,8 +129,9 @@ func (a *desktop) analyzeEvents() {
 		a.setError(err)
 		return
 	}
+	id := v.selected
 	a.work("Comparing observed executable depth…", func(ctx context.Context) (commit, error) {
-		report, err := a.service.DB.RecordedOpportunities(ctx, v.selected, buy, sell)
+		report, err := api.ArbOpportunities.Call(ctx, a.runtime, api.OpportunityRequest{Dataset: id, BuyFee: buy, SellFee: sell})
 		return func() { a.opportunities.report = &report }, err
 	})
 }
@@ -162,50 +155,9 @@ func optionalFee(value string) (*decimal.Decimal, error) {
 func (a *desktop) draftArbitrage(op engine.Opportunity) {
 	id := a.opportunities.selected
 	a.work("Loading instrument lot rules…", func(ctx context.Context) (commit, error) {
-		meta, _, err := a.service.DB.ArbDataset(ctx, id)
+		d, err := api.DraftArbitrage.Call(ctx, a.runtime, api.ArbDraftRequest{Dataset: id, Opportunity: op})
 		if err != nil {
 			return nil, err
-		}
-		d := engine.ArbDraft{
-			Hypothesis: "Test whether the recorded cross-venue spread survives independent fills and explicit costs.",
-			DatasetID:  id, Execution: engine.ArbExecution{ID: "event-book-queue", Version: "2", Queue: "trade-through"},
-			Policy:   engine.ArbPolicy{FailurePolicy: "hold-and-flag", MaxExposure: op.Executable, MaxNakedMS: 30_000, CountPending: true},
-			Terminal: "leave-open", Evidence: engine.ArbEvidence{Instruments: "observed", Funding: "missing", FX: "observed", Depth: "observed"},
-			Conditions: []engine.ArbCondition{{Code: "nonpositive-net", Description: "Net result is nonpositive", Metric: "netPnl", Comparator: "<=", Threshold: decimal.Zero}},
-		}
-		d.Evidence.Dataset = meta.Quality.Provenance[0]
-		if !meta.Quality.HasDepth {
-			d.Evidence.Depth = "missing"
-		}
-		if meta.Quality.Funding > 0 {
-			d.Evidence.Funding = "observed"
-		}
-		for _, leg := range []struct {
-			e    engine.OpportunityLeg
-			side string
-		}{{op.Buy, "buy"}, {op.Sell, "sell"}} {
-			rules, err := a.service.DB.ArbRules(ctx, leg.e.Instrument)
-			if err != nil {
-				return nil, err
-			}
-			i := slices.IndexFunc(rules, func(r store.PublishedRule) bool { return engine.RuleVisible(r.Rule, meta.StartAt) })
-			if i < 0 {
-				return nil, fmt.Errorf("no rule visible at the sample start for %s", leg.e.Instrument)
-			}
-			r := rules[i].Rule
-			step := r.QuantityStep
-			if step.IsZero() {
-				step = decimal.New(1, -12)
-			}
-			lots, _ := op.Executable.QuoRem(r.Multiplier.Mul(step), 0)
-			qty := lots.Mul(step)
-			d.InstrumentKeys = append(d.InstrumentKeys, r.Key)
-			d.Legs = append(d.Legs, engine.ArbLeg{ID: leg.side, Account: r.Venue, Instrument: r.Key, Side: leg.side, Quantity: qty, OrderType: "market"})
-			capital := engine.ArbCapital{Account: r.Venue, Venue: r.Venue, Currency: r.Settle, Amount: decimal.NewFromInt(10_000)}
-			if leg.side == "sell" && r.MarketType == "spot" {
-				capital.Inventory = []engine.ArbInventory{{Instrument: r.Key, Quantity: qty, Basis: leg.e.Price}}
-			}
-			d.Capital = append(d.Capital, capital)
 		}
 		return func() {
 			a.opportunities.form, a.opportunities.mode = newExperimentForm(d), "Experiment"
@@ -233,7 +185,7 @@ func (a *desktop) freezeArbitrage() {
 		return
 	}
 	a.work("Freezing experiment and rule hashes…", func(ctx context.Context) (commit, error) {
-		spec, err := a.service.DB.FreezeArb(ctx, d)
+		spec, err := api.FreezeArbitrage.Call(ctx, a.runtime, d)
 		return func() {
 			v := &a.opportunities
 			v.specs = append([]engine.ArbSpec{spec}, slices.DeleteFunc(v.specs, func(other engine.ArbSpec) bool { return other.ID == spec.ID })...)
@@ -246,12 +198,12 @@ func (a *desktop) freezeArbitrage() {
 
 func (a *desktop) runArbitrage(resume, checkpoint bool) {
 	id := a.opportunities.specID
-	options := store.ArbRunOptions{Resume: resume}
+	options := model.ArbRunOptions{Resume: resume}
 	if checkpoint {
 		options.StopAfter = 1
 	}
-	a.work("Replaying frozen events…", func(ctx context.Context) (commit, error) {
-		out, err := a.service.DB.RunArb(ctx, id, options)
+	a.workFor("Replaying frozen events…", 2*time.Minute, func(ctx context.Context) (commit, error) {
+		out, err := api.RunArbitrage.Call(ctx, a.runtime, api.ArbRunRequest{ID: id, Options: options})
 		if err != nil {
 			return nil, err
 		}
@@ -261,8 +213,8 @@ func (a *desktop) runArbitrage(resume, checkpoint bool) {
 func (a *desktop) inspectArbitrage() {
 	id := a.opportunities.specID
 	a.work("Loading run evidence…", func(ctx context.Context) (commit, error) {
-		r, err := a.service.DB.ArbRun(ctx, id)
-		if errors.Is(err, sql.ErrNoRows) {
+		r, err := api.ArbRun.Call(ctx, a.runtime, api.ID{ID: id})
+		if errors.Is(err, api.ErrNotFound) {
 			return func() { a.opportunities.run = nil }, nil
 		}
 		if err != nil {
@@ -271,14 +223,14 @@ func (a *desktop) inspectArbitrage() {
 		return a.readRun(ctx, r, 0)
 	})
 }
-func (a *desktop) readRun(ctx context.Context, r store.ArbRun, offset int) (commit, error) {
-	p := store.ArbFillPage{}
-	var comparison *store.ArbComparison
+func (a *desktop) readRun(ctx context.Context, r model.ArbRun, offset int) (commit, error) {
+	p := model.ArbFillPage{}
+	var comparison *model.ArbComparison
 	var err error
 	if r.Report != nil {
-		p, err = a.service.DB.ArbFills(ctx, r.RunID, offset, 100)
+		p, err = api.ArbFills.Call(ctx, a.runtime, api.Page{ID: r.RunID, Offset: offset, Limit: 100})
 		if offset == 0 && err == nil {
-			comp, err := a.service.DB.ArbComparison(ctx, r.Report.SpecID, 0, 20)
+			comp, err := api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: r.Report.SpecID, Limit: 20})
 			if err == nil {
 				comparison = &comp
 			}
@@ -305,12 +257,12 @@ func (a *desktop) stressArbitrage() {
 		return
 	}
 	id := a.opportunities.specID
-	a.work("Running paired stress scenario…", func(ctx context.Context) (commit, error) {
-		out, err := a.service.DB.RunArbStress(ctx, id, stress)
+	a.workFor("Running paired stress scenario…", 2*time.Minute, func(ctx context.Context) (commit, error) {
+		out, err := api.StressArbitrage.Call(ctx, a.runtime, api.ArbStressRequest{ID: id, Scenario: stress})
 		if err != nil {
 			return nil, err
 		}
-		comp, err := a.service.DB.ArbComparison(ctx, out.Outcome.SpecID, 0, 20)
+		comp, err := api.ArbComparison.Call(ctx, a.runtime, api.Page{ID: out.Outcome.SpecID, Limit: 20})
 		return func() { a.opportunities.comparison = &comp }, err
 	})
 }
@@ -518,7 +470,7 @@ func (a *desktop) eventInspector(c *ui.Context) {
 		if i := slices.Index(labels, current); before != current && i >= 0 {
 			v.selected, v.report = v.datasets[i].ID, nil
 		}
-		if index := slices.IndexFunc(v.datasets, func(d store.ArbDataset) bool { return d.ID == v.selected }); index >= 0 {
+		if index := slices.IndexFunc(v.datasets, func(d model.ArbDataset) bool { return d.ID == v.selected }); index >= 0 {
 			d := v.datasets[index]
 			label := strings.Join(d.Quality.Provenance, ", ")
 			if !d.Quality.Usable {

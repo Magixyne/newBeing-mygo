@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
 )
 
@@ -52,11 +53,11 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paused, err := db.RunArb(ctx, spec.ID, ArbRunOptions{StopAfter: 2})
+	paused, err := db.RunArb(ctx, spec.ID, model.ArbRunOptions{StopAfter: 2})
 	if err != nil || paused.Status != "paused" || paused.EventCursor != "perp-book" || paused.PrefixHash == "" {
 		t.Fatalf("pause: %v %+v", err, paused)
 	}
-	restore, err := db.RunArb(ctx, spec.ID, ArbRunOptions{Resume: true})
+	restore, err := db.RunArb(ctx, spec.ID, model.ArbRunOptions{Resume: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +90,7 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := db.RunArb(ctx, slipped.ID, ArbRunOptions{})
+	out, err := db.RunArb(ctx, slipped.ID, model.ArbRunOptions{})
 	if err != nil || out.Report.PnL.Net == nil || !out.Report.PnL.Net.Equal(d("2.95")) || !out.Report.Costs.Slippage.Equal(d("2.05")) {
 		t.Fatalf("slippage must affect both settlement and the cost report: %v %+v", err, out.Report)
 	}
@@ -99,7 +100,7 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err = db.RunArb(ctx, closeSpec.ID, ArbRunOptions{})
+	out, err = db.RunArb(ctx, closeSpec.ID, model.ArbRunOptions{})
 	if err != nil || out.Report.PnL.Net == nil || !out.Report.PnL.Net.Equal(d("-2")) {
 		t.Fatalf("terminal fills must use recorded executable prices: %v %+v", err, out.Report)
 	}
@@ -113,7 +114,7 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err = db.RunArb(ctx, withoutInventory.ID, ArbRunOptions{})
+	out, err = db.RunArb(ctx, withoutInventory.ID, model.ArbRunOptions{})
 	if err != nil || out.Report.Legs[0].Status != "rejected" || !out.Report.Legs[0].Filled.IsZero() {
 		t.Fatalf("spot sell without inventory: %v %+v", err, out.Report)
 	}
@@ -122,7 +123,7 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err = db.RunArb(ctx, withInventory.ID, ArbRunOptions{})
+	out, err = db.RunArb(ctx, withInventory.ID, model.ArbRunOptions{})
 	if err != nil || out.Report.PnL.Net == nil || !out.Report.PnL.Net.Equal(d("2")) || !out.Report.PnL.Reconciled {
 		t.Fatalf("opening spot inventory must enter the settlement basis: %v %+v", err, out.Report)
 	}
@@ -140,7 +141,7 @@ func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err = db.RunArb(ctx, unwind.ID, ArbRunOptions{})
+	out, err = db.RunArb(ctx, unwind.ID, model.ArbRunOptions{})
 	if err != nil || !out.Report.Residual["BTC"].IsZero() || out.Report.PnL.Net == nil || !out.Report.PnL.Net.Equal(d("-1")) {
 		t.Fatalf("a rejected leg must unwind the filled leg on subsequent evidence: %v %+v", err, out.Report)
 	}

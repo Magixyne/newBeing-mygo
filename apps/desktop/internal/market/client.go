@@ -8,13 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
 type Client struct {
@@ -23,37 +23,6 @@ type Client struct {
 
 func New() *Client {
 	return &Client{http: &http.Client{Timeout: 20 * time.Second}}
-}
-
-type History struct {
-	Bars   []engine.Candle `json:"candles"`
-	Source string          `json:"source"`
-}
-
-var symbolPattern = regexp.MustCompile(`^[A-Z0-9]{2,20}/[A-Z0-9]{2,20}$`)
-var durations = map[string]time.Duration{
-	"1m": time.Minute, "5m": 5 * time.Minute, "15m": 15 * time.Minute,
-	"30m": 30 * time.Minute, "1h": time.Hour, "4h": 4 * time.Hour, "1d": 24 * time.Hour,
-}
-var Exchanges = []string{"binance", "coinbaseexchange", "okx", "kraken"}
-
-func Interval(tf string) time.Duration { return durations[tf] }
-
-func Timeframes(exchange string) []string {
-	if exchange == "coinbaseexchange" {
-		return []string{"1m", "5m", "15m", "1h", "1d"}
-	}
-	return []string{"1m", "5m", "15m", "30m", "1h", "4h", "1d"}
-}
-
-func Validate(m engine.Market) error {
-	if !slices.Contains(Exchanges, m.Exchange) || !slices.Contains(Timeframes(m.Exchange), m.Timeframe) {
-		return errors.New("unsupported exchange or timeframe")
-	}
-	if !symbolPattern.MatchString(m.Symbol) {
-		return errors.New("enter an uppercase BASE/QUOTE spot symbol")
-	}
-	return nil
 }
 
 func (c *Client) get(ctx context.Context, endpoint string, query url.Values, to any) error {
@@ -77,21 +46,21 @@ func (c *Client) get(ctx context.Context, endpoint string, query url.Values, to 
 	return nil
 }
 
-func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time.Time) (History, error) {
-	if err := Validate(m); err != nil {
-		return History{}, err
+func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time.Time) (model.History, error) {
+	if err := model.ValidateMarket(m); err != nil {
+		return model.History{}, err
 	}
 	if limit < 2 || limit > 290 {
-		return History{}, errors.New("candle limit must be between 2 and 290")
+		return model.History{}, errors.New("candle limit must be between 2 and 290")
 	}
 	if end.IsZero() {
 		end = time.Now()
 	}
 	if end.After(time.Now().Add(time.Second)) {
-		return History{}, errors.New("candle cutoff is in the future")
+		return model.History{}, errors.New("candle cutoff is in the future")
 	}
 	base, quote, _ := strings.Cut(m.Symbol, "/")
-	tf := Interval(m.Timeframe)
+	tf := model.Interval(m.Timeframe)
 	q := url.Values{}
 	var (
 		rows   [][]json.RawMessage
@@ -149,15 +118,15 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 			}
 			last := payload.Data[len(payload.Data)-1]
 			if len(last) == 0 {
-				return History{}, errors.New("empty OKX OHLCV row")
+				return model.History{}, errors.New("empty OKX OHLCV row")
 			}
 			stamp, parseErr := number(last[0])
 			if parseErr != nil {
-				return History{}, parseErr
+				return model.History{}, parseErr
 			}
 			previous, _ := strconv.ParseInt(q.Get("after"), 10, 64)
 			if int64(stamp) >= previous {
-				return History{}, errors.New("OKX history cursor did not advance")
+				return model.History{}, errors.New("OKX history cursor did not advance")
 			}
 			rows = append(rows, payload.Data...)
 			q.Set("after", strconv.FormatInt(int64(stamp), 10))
@@ -194,19 +163,19 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 		}
 	}
 	if err != nil {
-		return History{}, err
+		return model.History{}, err
 	}
 	bars, err := normalize(m.Exchange, rows, tf, end)
 	if err != nil {
-		return History{}, fmt.Errorf("%s: %w", source, err)
+		return model.History{}, fmt.Errorf("%s: %w", source, err)
 	}
 	if len(bars) > limit {
 		bars = bars[len(bars)-limit:]
 	}
 	if len(bars) == 0 {
-		return History{}, fmt.Errorf("%s returned no completed candles for this window", source)
+		return model.History{}, fmt.Errorf("%s returned no completed candles for this window", source)
 	}
-	return History{Bars: bars, Source: source}, nil
+	return model.History{Bars: bars, Source: source}, nil
 }
 
 func number(raw json.RawMessage) (float64, error) {

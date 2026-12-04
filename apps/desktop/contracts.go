@@ -11,7 +11,8 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/shopspring/decimal"
@@ -22,7 +23,7 @@ type contractView struct {
 	products                                    []engine.Instrument
 	active                                      *engine.Instrument
 	quote                                       *engine.ContractQuote
-	history                                     market.History
+	history                                     model.History
 	account                                     *engine.ContractAccount
 	lastFill                                    *engine.ContractFill
 	capital, qty, limit, leverage, side, action string
@@ -35,14 +36,11 @@ func newContractView() contractView {
 func (a *desktop) findContracts() {
 	kind, filter := a.contracts.kind, a.contracts.filter
 	a.work("Searching native instruments…", func(ctx context.Context) (commit, error) {
-		feed, err := a.service.Contracts(ctx)
+		found, err := api.FindContracts.Call(ctx, a.runtime, api.ContractQuery{Kind: kind, Query: filter})
 		if err != nil {
 			return nil, err
 		}
-		items, partial := feed.Instruments(ctx, kind, filter)
-		if err := a.service.DB.LiveAllowed(ctx); err != nil {
-			return nil, err
-		}
+		items := found.Instruments
 		return func() {
 			a.contracts.products = items
 			a.contracts.selected = ""
@@ -52,8 +50,8 @@ func (a *desktop) findContracts() {
 			if active := a.contracts.active; active != nil && slices.ContainsFunc(items, func(i engine.Instrument) bool { return i.ID == active.ID }) {
 				a.contracts.selected = active.ID
 			}
-			if partial != nil {
-				a.setError(partial)
+			if found.Warning != "" {
+				a.setError(errors.New(found.Warning))
 			}
 		}, nil
 	})
@@ -67,45 +65,22 @@ func (a *desktop) loadContract() {
 	}
 	i := a.contracts.products[idx]
 	a.work("Loading native contract…", func(ctx context.Context) (commit, error) {
-		feed, err := a.service.Contracts(ctx)
+		view, err := api.LoadContract.Call(ctx, a.runtime, i)
 		if err != nil {
-			return nil, err
-		}
-		type hist struct {
-			history market.History
-			err     error
-		}
-		candles := make(chan hist, 1)
-		go func() {
-			if i.Kind == "option" {
-				candles <- hist{}
-				return
-			}
-			h, e := feed.ContractHistory(ctx, i)
-			candles <- hist{h, e}
-		}()
-		q, quoteErr := feed.ContractQuote(ctx, i)
-		account, accountErr := a.service.DB.ContractAccount(ctx, i.Venue, i.Settle)
-		history := <-candles
-		if err := a.service.DB.LiveAllowed(ctx); err != nil {
 			return nil, err
 		}
 		return func() {
 			v := &a.contracts
 			if v.active == nil || v.active.ID != id {
-				v.history, v.lastFill, v.limit = market.History{}, nil, ""
+				v.history, v.lastFill, v.limit = model.History{}, nil, ""
 				v.action, v.side, v.leverage = "open", "long", "1"
 			}
-			v.active, v.account = &i, account
-			v.quote = nil
-			if history.err == nil {
-				v.history = history.history
+			v.active, v.account, v.quote = &i, view.Account, view.Quote
+			if view.History != nil {
+				v.history = *view.History
 			}
-			if quoteErr == nil {
-				v.quote = &q
-			}
-			if err := errors.Join(quoteErr, history.err, accountErr); err != nil {
-				a.setError(err)
+			if len(view.Warnings) != 0 {
+				a.setError(errors.New(strings.Join(view.Warnings, " · ")))
 			}
 		}, nil
 	})
@@ -119,7 +94,7 @@ func (a *desktop) openContractAccount() {
 		return
 	}
 	a.work("Opening isolated Paper account…", func(ctx context.Context) (commit, error) {
-		account, err := a.service.DB.OpenContractAccount(ctx, i.Venue, i.Settle, capital)
+		account, err := api.OpenContractAccount.Call(ctx, a.runtime, api.ContractAccountRequest{Venue: i.Venue, Settle: i.Settle, Capital: capital})
 		return func() { a.contracts.account = &account }, err
 	})
 }
@@ -169,23 +144,10 @@ func (a *desktop) contractOrder() {
 		return
 	}
 	a.work("Fetching a fresh two-sided quote for Paper…", func(ctx context.Context) (commit, error) {
-		f, err := a.service.Contracts(ctx)
-		if err != nil {
-			return nil, err
-		}
-		current, err := f.Instrument(ctx, order.InstrumentID)
-		if err != nil {
-			return nil, err
-		}
-		if current.Settle != i.Settle {
-			return nil, errors.New("settlement currency changed; reload the instrument")
-		}
-		q, err := f.ContractQuote(ctx, current)
-		if err != nil {
-			return nil, err
-		}
-		account, fill, err := a.service.DB.ContractFill(ctx, current, q, order)
-		return func() { a.contracts.quote, a.contracts.account, a.contracts.lastFill = &q, &account, &fill }, err
+		out, err := api.ExecuteContract.Call(ctx, a.runtime, api.ContractOrderRequest{Order: order, ExpectedSettle: i.Settle})
+		return func() {
+			a.contracts.quote, a.contracts.account, a.contracts.lastFill = &out.Quote, &out.Account, &out.Fill
+		}, err
 	})
 }
 

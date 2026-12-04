@@ -34,11 +34,13 @@ type factorNode struct {
 	at                 int
 	number             float64
 	left, right, other *factorNode
+	args               []*factorNode
 }
 type factorParser struct {
 	text            string
 	i, depth, nodes int
 	defined         map[string]*factorNode
+	alpha           bool
 }
 
 var factorNumber = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?`)
@@ -81,7 +83,10 @@ func (p *factorParser) parse() (*factorNode, error) {
 			p.i = save
 			break
 		}
-		if slices.Contains(factorFields, word) || p.defined[word] != nil {
+		if (!p.alpha && slices.Contains(factorFields, word)) || p.defined[word] != nil {
+			if p.alpha {
+				return nil, p.fail(save, "validation", "Duplicate variable: "+word)
+			}
 			return nil, p.fail(save, "validation", "Cannot assign a field or duplicate variable")
 		}
 		n, err := p.parseExpr(1)
@@ -107,16 +112,18 @@ func (p *factorParser) parse() (*factorNode, error) {
 
 func precedence(op string) int {
 	switch op {
-	case "||":
+	case "||", "|":
 		return 1
-	case "&&":
+	case "&&", "&":
 		return 2
 	case "==", "!=", "<", ">", "<=", ">=":
 		return 3
 	case "+", "-":
 		return 4
-	case "*", "/":
+	case "*", "/", "%":
 		return 5
+	case "^", "**":
+		return 6
 	default:
 		return 0
 	}
@@ -131,6 +138,10 @@ func (p *factorParser) parseExpr(minimum int) (*factorNode, error) {
 	left, err := p.prefix()
 	if err != nil {
 		return nil, err
+	}
+	ops := factorOps
+	if p.alpha {
+		ops = alphaFactorOps
 	}
 	for {
 		p.space()
@@ -150,13 +161,17 @@ func (p *factorParser) parseExpr(minimum int) (*factorNode, error) {
 			left = &factorNode{op: "?", at: at, left: left, right: branch, other: other}
 			continue
 		}
-		i := slices.IndexFunc(factorOps, func(op string) bool { return strings.HasPrefix(p.text[p.i:], op) })
-		if i < 0 || precedence(factorOps[i]) < minimum {
+		i := slices.IndexFunc(ops, func(op string) bool { return strings.HasPrefix(p.text[p.i:], op) })
+		if i < 0 || precedence(ops[i]) < minimum {
 			break
 		}
-		op := factorOps[i]
+		op := ops[i]
 		p.i += len(op)
-		right, err := p.parseExpr(precedence(op) + 1)
+		next := precedence(op) + 1
+		if op == "^" || op == "**" {
+			next--
+		}
+		right, err := p.parseExpr(next)
 		if err != nil {
 			return nil, err
 		}
@@ -204,6 +219,9 @@ func (p *factorParser) prefix() (*factorNode, error) {
 		return nil, p.fail(at, "syntax", "Expected expression")
 	}
 	if p.take("(") {
+		if p.alpha {
+			return p.alphaCall(at, name)
+		}
 		if !slices.Contains(factorCalls, name) {
 			return nil, p.fail(at, "validation", "Unsupported single-series function: "+name)
 		}
@@ -226,6 +244,12 @@ func (p *factorParser) prefix() (*factorNode, error) {
 			return nil, p.fail(p.i, "syntax", "Expected ')' after window")
 		}
 		return &factorNode{op: "call", name: name, left: arg, number: n, at: at}, nil
+	}
+	if p.alpha {
+		if n := p.defined[name]; n != nil {
+			return n, nil
+		}
+		return &factorNode{op: "field", name: name, at: at}, nil
 	}
 	if slices.Contains(factorFields, name) {
 		return &factorNode{op: "field", name: name, at: at}, nil

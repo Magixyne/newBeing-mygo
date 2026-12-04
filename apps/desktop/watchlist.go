@@ -8,7 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/SwufeFox/newBeing/desktop/internal/store"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
+	api "github.com/SwufeFox/newBeing/desktop/internal/runtimeapi"
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -40,7 +41,7 @@ func (a *desktop) watchEdit(action string) {
 	}
 	exchange := a.market.Exchange
 	a.work("Saving watchlist…", func(ctx context.Context) (commit, error) {
-		pairs, err := a.service.DB.EditWatchlist(ctx, exchange, pair, action)
+		pairs, err := api.EditWatchlist.Call(ctx, a.runtime, api.WatchlistEdit{Exchange: exchange, Symbol: pair, Action: action})
 		return func() {
 			a.watch.pairs = pairs
 			if action == "add" {
@@ -67,7 +68,7 @@ func (a *desktop) watchExport() {
 	if a.window == nil || a.busy || a.frozen() {
 		return
 	}
-	body, err := store.ExportWatchlist(a.watch.exchange, a.watch.pairs)
+	body, err := model.ExportWatchlist(a.watch.exchange, a.watch.pairs)
 	if err != nil {
 		a.setError(err)
 		return
@@ -137,7 +138,7 @@ func (a *desktop) watchPanel(c *ui.Context, dense bool) {
 		ui.Row(c).Gap(4).Children(func() {
 			b := ui.Button(c, tr(c, "Copy")).Disabled(len(v.pairs) == 0 || a.busy).Tooltip("Copy TradingView-format symbols")
 			if b.Clicked() {
-				data, err := store.ExportWatchlist(v.exchange, v.pairs)
+				data, err := model.ExportWatchlist(v.exchange, v.pairs)
 				if err != nil {
 					a.setError(err)
 				} else {

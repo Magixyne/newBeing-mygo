@@ -14,14 +14,8 @@ import (
 	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
-	"github.com/SwufeFox/newBeing/desktop/internal/market"
+	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	_ "modernc.org/sqlite"
-)
-
-var (
-	ErrReplay   = errors.New("finish the active Replay before accessing public market data, research or normal Paper")
-	ErrNoNext   = errors.New("the frozen dataset has no further bars")
-	ErrConflict = errors.New("replay changed in another window; reload and try again")
 )
 
 //go:embed arbitrage.sql
@@ -42,6 +36,10 @@ func Open(dir string) (*Store, error) {
 	// Use SQLite URI parameters on every connection, including connections
 	// opened after a busy error, with an immediate lock for every mutation.
 	file := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	if file.Path[0] != '/' {
+		// SQLite expects /C:/... in the path component of a Windows file URI.
+		file.Path = "/" + file.Path
+	}
 	file.RawQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_txlock=immediate"
 	db, err := sql.Open("sqlite", file.String())
 	if err != nil {
@@ -74,7 +72,7 @@ func Open(dir string) (*Store, error) {
 		);
 		CREATE TABLE IF NOT EXISTS desktop_previews (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, payload BLOB NOT NULL);
 		CREATE TABLE IF NOT EXISTS desktop_shared_spot (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
-	` + arbitrageSchema); err != nil {
+	` + arbitrageSchema + alphaSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -105,7 +103,7 @@ func liveAllowed(ctx context.Context, q queryer) error {
 		return err
 	}
 	if active {
-		return ErrReplay
+		return model.ErrReplay
 	}
 	return nil
 }
@@ -131,7 +129,7 @@ func (s *Store) Market(ctx context.Context) (engine.Market, error) {
 }
 
 func (s *Store) SetMarket(ctx context.Context, m engine.Market) error {
-	if err := market.Validate(m); err != nil {
+	if err := model.ValidateMarket(m); err != nil {
 		return err
 	}
 	payload, err := json.Marshal(m)
@@ -147,14 +145,9 @@ func (s *Store) SetMarket(ctx context.Context, m engine.Market) error {
 	})
 }
 
-type Dataset struct {
-	engine.Market
-	History market.History `json:"history"`
-}
-
 func datasetID(payload []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(payload)) }
 
-func putDataset(ctx context.Context, tx *sql.Tx, data Dataset) (string, error) {
+func putDataset(ctx context.Context, tx *sql.Tx, data model.Dataset) (string, error) {
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return "", err
@@ -164,20 +157,20 @@ func putDataset(ctx context.Context, tx *sql.Tx, data Dataset) (string, error) {
 	return id, err
 }
 
-func getDataset(ctx context.Context, q queryer, id string) (Dataset, error) {
+func getDataset(ctx context.Context, q queryer, id string) (model.Dataset, error) {
 	var payload []byte
 	if err := q.QueryRowContext(ctx, "SELECT payload FROM desktop_datasets WHERE id=?", id).Scan(&payload); err != nil {
-		return Dataset{}, err
+		return model.Dataset{}, err
 	}
 	if datasetID(payload) != id {
-		return Dataset{}, errors.New("frozen candle dataset failed digest verification")
+		return model.Dataset{}, errors.New("frozen candle dataset failed digest verification")
 	}
-	var data Dataset
+	var data model.Dataset
 	err := json.Unmarshal(payload, &data)
 	return data, err
 }
 
-func (s *Store) SaveResult(ctx context.Context, data Dataset, result engine.Result) (engine.Result, error) {
+func (s *Store) SaveResult(ctx context.Context, data model.Dataset, result engine.Result) (engine.Result, error) {
 	if data.Market != result.Market {
 		return engine.Result{}, errors.New("result and dataset markets differ")
 	}
@@ -222,19 +215,19 @@ func (s *Store) Results(ctx context.Context) ([]engine.Result, error) {
 	return results, rows.Err()
 }
 
-func (s *Store) ResearchDataset(ctx context.Context, id string) (Dataset, error) {
+func (s *Store) ResearchDataset(ctx context.Context, id string) (model.Dataset, error) {
 	if err := s.LiveAllowed(ctx); err != nil {
-		return Dataset{}, err
+		return model.Dataset{}, err
 	}
 	data, err := getDataset(ctx, s.db, id)
 	if err != nil {
-		return Dataset{}, err
+		return model.Dataset{}, err
 	}
 	return data, s.LiveAllowed(ctx)
 }
 
-func (s *Store) StartReplay(ctx context.Context, data Dataset, cutoff time.Time) (engine.Replay, error) {
-	interval := market.Interval(data.Timeframe)
+func (s *Store) StartReplay(ctx context.Context, data model.Dataset, cutoff time.Time) (engine.Replay, error) {
+	interval := model.Interval(data.Timeframe)
 	if interval <= 0 || cutoff.After(time.Now()) {
 		return engine.Replay{}, errors.New("invalid timeframe or future Replay cutoff")
 	}
@@ -285,22 +278,13 @@ func (s *Store) ActiveReplay(ctx context.Context) (*engine.Replay, error) {
 	return &replay, err
 }
 
-type ReplayCommand struct {
-	Action      string
-	Order       engine.ReplayOrder
-	CancelID    string
-	Notes       string
-	Tags        []string
-	SaveJournal bool
-}
-
-func (s *Store) ReplayCommand(ctx context.Context, id string, revision int, cmd ReplayCommand) (engine.Replay, error) {
+func (s *Store) ReplayCommand(ctx context.Context, id string, revision int, cmd model.ReplayCommand) (engine.Replay, error) {
 	var replay engine.Replay
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		var err error
 		replay, err = decode[engine.Replay](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_replays WHERE id=? AND finished=0", id))
 		if errors.Is(err, sql.ErrNoRows) || err == nil && replay.Revision != revision {
-			return ErrConflict
+			return model.ErrConflict
 		}
 		if err != nil {
 			return err
@@ -313,9 +297,9 @@ func (s *Store) ReplayCommand(ctx context.Context, id string, revision int, cmd 
 			}
 			bars, cursor := data.History.Bars, len(replay.Bars)
 			if cursor >= len(bars) {
-				return ErrNoNext
+				return model.ErrNoNext
 			}
-			if err := replay.Reveal(bars[cursor], market.Interval(replay.Timeframe)); err != nil {
+			if err := replay.Reveal(bars[cursor], model.Interval(replay.Timeframe)); err != nil {
 				return err
 			}
 		case "order":
