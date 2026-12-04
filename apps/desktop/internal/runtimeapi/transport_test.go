@@ -121,6 +121,47 @@ func TestCommandRequestConstraints(t *testing.T) {
 	}
 }
 
+// The predecessor's 95816ee request-limit fix covered declared and streamed bodies.
+func TestCommandBodySizeBoundary(t *testing.T) {
+	const command Command[Empty, Empty] = "body-boundary"
+	for _, length := range []int{maxCommandBytes - 1, maxCommandBytes, maxCommandBytes + 1} {
+		for _, knownLength := range []bool{false, true} {
+			for _, valid := range []bool{false, true} {
+				name := fmt.Sprintf("bytes-%d/declared-%t/valid-%t", length, knownLength, valid)
+				t.Run(name, func(t *testing.T) {
+					called := false
+					mux := http.NewServeMux()
+					Bind(mux, command, func(context.Context, Empty) (Empty, error) {
+						called = true
+						return Empty{}, nil
+					})
+					end := "{}"
+					if !valid {
+						end = "{ "
+					}
+					body := strings.Repeat(" ", length-len(end)) + end
+					req := httptest.NewRequest(http.MethodPost, commandPrefix+string(command), strings.NewReader(body))
+					req.Header.Set("Content-Type", jsonMediaType)
+					if !knownLength {
+						req.ContentLength = -1
+					}
+					resp := httptest.NewRecorder()
+					mux.ServeHTTP(resp, req)
+					want := http.StatusOK
+					if length > maxCommandBytes {
+						want = http.StatusRequestEntityTooLarge
+					} else if !valid {
+						want = http.StatusBadRequest
+					}
+					if resp.Code != want || called != (want == http.StatusOK) {
+						t.Fatalf("status = %d, want %d, handler called = %t: %s", resp.Code, want, called, resp.Body)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestClientDoesNotFollowRedirect(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("client followed a redirect to another listener")

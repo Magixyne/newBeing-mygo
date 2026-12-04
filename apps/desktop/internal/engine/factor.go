@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -294,30 +295,36 @@ func EvaluateFactor(expression string, bars []Candle) FactorResult {
 		if budget < 0 {
 			return nil, p.fail(n.at, "validation", "Factor exceeds the computation budget")
 		}
-		var l, r, o []float64
-		for i, c := range []*factorNode{n.left, n.right, n.other} {
-			if c == nil {
-				continue
+		var operands [3]alphaValue
+		args := operands[:0]
+		for _, child := range [...]*factorNode{n.left, n.right, n.other} {
+			if child == nil {
+				break
 			}
-			values, err := evaluate(c, depth+1)
+			column, err := evaluate(child, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			switch i {
-			case 0:
-				l = values
-			case 1:
-				r = values
-			case 2:
-				o = values
-			}
+			args = append(args, alphaValue{column: column})
 		}
 		out := make([]float64, len(bars))
-		for i, bar := range bars {
-			switch n.op {
-			case "number":
+		switch n.op {
+		case "call":
+			window := int(n.number)
+			if n.name == "ts_std_dev" {
+				// Preserve the single-series dialect's two-pass variance.
+				for i := range out {
+					out[i] = factorStdDev(args[0].column, i, window)
+				}
+			} else if err := alphaTime(context.Background(), 1, n.name, window, args, out); err != nil {
+				return nil, err
+			}
+		case "number":
+			for i := range out {
 				out[i] = n.number
-			case "field":
+			}
+		case "field":
+			for i, bar := range bars {
 				switch n.name {
 				case "open":
 					out[i] = bar.Open
@@ -330,27 +337,10 @@ func EvaluateFactor(expression string, bars []Candle) FactorResult {
 				case "volume":
 					out[i] = bar.Volume
 				}
-			case "call":
-				out[i] = factorWindow(n.name, l, i, int(n.number))
-			case "?":
-				out[i] = math.NaN()
-				if Finite(l[i]) {
-					out[i] = o[i]
-					if l[i] != 0 {
-						out[i] = r[i]
-					}
-				}
-			case "un+":
-				out[i] = l[i]
-			case "un-":
-				out[i] = -l[i]
-			case "un!":
-				out[i] = math.NaN()
-				if Finite(l[i]) {
-					out[i] = factorBoolean(l[i] == 0)
-				}
-			default:
-				out[i] = factorBinary(n.op, l[i], r[i])
+			}
+		default:
+			for i := range out {
+				out[i] = alphaPoint(n.op, args, i, true)
 			}
 		}
 		memo[n] = out
@@ -363,7 +353,7 @@ func EvaluateFactor(expression string, bars []Candle) FactorResult {
 	values := make([]*float64, len(out))
 	for i, v := range out {
 		if Finite(v) {
-			values[i] = &v
+			values[i] = &out[i]
 		}
 	}
 	return FactorResult{OK: true, Values: values, Errors: []FactorError{}}
@@ -375,94 +365,23 @@ func factorBoolean(v bool) float64 {
 	}
 	return 0
 }
-func factorBinary(op string, a, b float64) float64 {
-	if !Finite(a) {
-		return math.NaN()
-	}
-	if op == "&&" && a == 0 {
-		return 0
-	}
-	if op == "||" && a != 0 {
-		return 1
-	}
-	if !Finite(b) {
-		return math.NaN()
-	}
-	switch op {
-	case "+":
-		return a + b
-	case "-":
-		return a - b
-	case "*":
-		return a * b
-	case "/":
-		if b != 0 {
-			return a / b
-		}
-	case "==":
-		return factorBoolean(a == b)
-	case "!=":
-		return factorBoolean(a != b)
-	case "<":
-		return factorBoolean(a < b)
-	case ">":
-		return factorBoolean(a > b)
-	case "<=":
-		return factorBoolean(a <= b)
-	case ">=":
-		return factorBoolean(a >= b)
-	case "&&", "||":
-		return factorBoolean(b != 0)
-	}
-	return math.NaN()
-}
 
-func factorWindow(name string, series []float64, i, n int) float64 {
-	if name == "ts_delay" || name == "ts_delta" {
-		if i < n {
-			return math.NaN()
-		}
-		if name == "ts_delay" {
-			return series[i-n]
-		}
-		return series[i] - series[i-n]
-	}
+func factorStdDev(series []float64, i, n int) float64 {
 	if i+1 < n {
 		return math.NaN()
 	}
 	values := series[i+1-n : i+1]
-	sum, low, high := 0.0, math.Inf(1), math.Inf(-1)
-	less, same := 0, 0
+	var sum float64
 	for _, v := range values {
 		if !Finite(v) {
 			return math.NaN()
 		}
 		sum += v
-		low, high = min(low, v), max(high, v)
-		if v < series[i] {
-			less++
-		} else if v == series[i] {
-			same++
-		}
 	}
-	switch name {
-	case "ts_sum":
-		return sum
-	case "ts_mean":
-		return sum / float64(n)
-	case "ts_min":
-		return low
-	case "ts_max":
-		return high
-	case "ts_rank":
-		return (float64(less) + float64(same+1)/2) / float64(n)
-	case "ts_std_dev":
-		mean := sum / float64(n)
-		variance := 0.0
-		for _, v := range values {
-			variance += (v - mean) * (v - mean)
-		}
-		return math.Sqrt(variance / float64(n))
+	mean := sum / float64(n)
+	var variance float64
+	for _, v := range values {
+		variance += (v - mean) * (v - mean)
 	}
-	return math.NaN()
+	return math.Sqrt(variance / float64(n))
 }

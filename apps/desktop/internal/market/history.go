@@ -15,14 +15,15 @@ func (c *Client) OHLCVWindow(ctx context.Context, m engine.Market, limit int, st
 		return model.History{}, err
 	}
 	step := model.Interval(m.Timeframe)
+	now := time.Now()
 	if end.IsZero() {
-		end = time.Now().UTC().Truncate(step)
+		end = now.UTC().Truncate(step)
 	}
-	if end.UnixMilli()%step.Milliseconds() != 0 || end.After(time.Now()) {
+	if !end.Equal(end.Truncate(step)) || end.Before(time.Unix(0, 0)) || end.After(now) {
 		return model.History{}, errors.New("end must be a completed UTC candle boundary")
 	}
 	if !start.IsZero() {
-		if start.UnixMilli()%step.Milliseconds() != 0 || start.Before(time.Unix(0, 0)) || !start.Before(end) {
+		if !start.Equal(start.Truncate(step)) || start.Before(time.Unix(0, 0)) || !start.Before(end) {
 			return model.History{}, errors.New("start must precede end on the UTC candle grid")
 		}
 		n := end.Sub(start) / step
@@ -33,7 +34,7 @@ func (c *Client) OHLCVWindow(ctx context.Context, m engine.Market, limit int, st
 	} else if limit < 2 || limit > model.MaxLatestBars {
 		return model.History{}, errors.New("latest limit must be between 2 and 1000")
 	}
-	windows := [][]engine.Candle{}
+	joined := make([]engine.Candle, limit)
 	next := end
 	var source string
 	remaining := limit
@@ -43,9 +44,6 @@ func (c *Client) OHLCVWindow(ctx context.Context, m engine.Market, limit int, st
 			return model.History{}, err
 		}
 		bars := page.Bars
-		if len(bars) == 0 {
-			return model.History{}, errors.New("provider returned no rows for the requested candle window")
-		}
 		if len(bars) > remaining {
 			bars = bars[len(bars)-remaining:]
 		}
@@ -53,17 +51,15 @@ func (c *Client) OHLCVWindow(ctx context.Context, m engine.Market, limit int, st
 		if !last.Add(step).Equal(next) {
 			return model.History{}, fmt.Errorf("%s did not supply the expected completed candle at %s", page.Source, next.Add(-step).UTC())
 		}
+		// Page rows are validated, sorted, and on the UTC grid. If their span
+		// exceeds their count, at least one candle is missing inside the page.
+		if bars[0].Timestamp != next.UnixMilli()-int64(len(bars))*step.Milliseconds() {
+			return model.History{}, fmt.Errorf("%s did not supply a contiguous candle window ending at %s", page.Source, next.UTC())
+		}
 		source = page.Source
-		windows = append(windows, bars)
 		remaining -= len(bars)
+		copy(joined[remaining:], bars)
 		next = time.UnixMilli(bars[0].Timestamp)
-	}
-	joined := make([]engine.Candle, 0, limit)
-	for i := len(windows) - 1; i >= 0; i-- {
-		joined = append(joined, windows[i]...)
-	}
-	if err := engine.ValidateHistory(joined, step.Milliseconds()); err != nil {
-		return model.History{}, err
 	}
 	return model.History{Bars: joined, Source: source}, nil
 }

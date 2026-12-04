@@ -243,7 +243,7 @@ func (p *alphaProgram) compile(n *factorNode, depth int) (int, error) {
 		for j, i := range s.args {
 			values[j].scalar = p.steps[i].value
 		}
-		s.folded, s.value = true, alphaFinite(alphaPoint(s.op, values[:len(s.args)], 0))
+		s.folded, s.value = true, alphaFinite(alphaPoint(s.op, values[:len(s.args)], 0, false))
 	} else {
 		for _, i := range s.args {
 			p.steps[i].uses++
@@ -292,8 +292,12 @@ func (p *alphaProgram) run(ctx context.Context, in alphaInputs, root int) ([]flo
 		case alphaTimeOp:
 			if step.op != "ts_delay" && step.op != "ts_delta" && !alphaScalarOperands(args) {
 				samples := int64(max(0, in.rows-step.window+1)*in.cols) * int64(step.window)
-				if step.op == "ts_min" || step.op == "ts_max" {
+				switch {
+				case step.op == "ts_min" || step.op == "ts_max":
 					samples = min(samples, 2*int64(cells))
+				case step.op == "ts_rank" && useRankTree(in.rows, step.window):
+					samples = int64(cells) * rankTreeWork(in.rows)
+					reserve += 2*in.rows + 1
 				}
 				cost += samples
 			}
@@ -348,7 +352,7 @@ func (p *alphaProgram) run(ctx context.Context, in alphaInputs, root int) ([]flo
 			}
 			switch step.kind {
 			case alphaPointOp:
-				err = alphaFill(ctx, out, func(j int) float64 { return alphaPoint(step.op, args, j) })
+				err = alphaFill(ctx, out, func(j int) float64 { return alphaPoint(step.op, args, j, false) })
 			case alphaTimeOp:
 				err = alphaTime(ctx, in.cols, step.op, step.window, args, out)
 			case alphaTradeOp:
@@ -419,7 +423,7 @@ func alphaFinite(v float64) float64 {
 	return math.NaN()
 }
 
-func alphaPoint(op string, args []alphaValue, i int) float64 {
+func alphaPoint(op string, args []alphaValue, i int, shortCircuit bool) float64 {
 	a := args[0].at(i)
 	if op == "is_nan" {
 		return factorBoolean(!Finite(a))
@@ -476,6 +480,14 @@ func alphaPoint(op string, args []alphaValue, i int) float64 {
 		}
 		return a
 	}
+	if shortCircuit {
+		if op == "&&" && a == 0 {
+			return 0
+		}
+		if op == "||" && a != 0 {
+			return 1
+		}
+	}
 	b := args[1].at(i)
 	if !Finite(b) {
 		return math.NaN()
@@ -491,9 +503,26 @@ func alphaPoint(op string, args []alphaValue, i int) float64 {
 		return math.Copysign(math.Pow(math.Abs(a), b), a)
 	case "%":
 		return math.Mod(a, b)
-	default:
-		return factorBinary(op, a, b)
+	case "-":
+		return a - b
+	case "/":
+		if b != 0 {
+			return a / b
+		}
+	case "==":
+		return factorBoolean(a == b)
+	case "!=":
+		return factorBoolean(a != b)
+	case "<":
+		return factorBoolean(a < b)
+	case ">":
+		return factorBoolean(a > b)
+	case "<=":
+		return factorBoolean(a <= b)
+	case ">=":
+		return factorBoolean(a >= b)
 	}
+	return math.NaN()
 }
 
 func alphaTrade(cols int, args []alphaValue, out []float64, i int) float64 {
@@ -525,6 +554,9 @@ func alphaTime(ctx context.Context, cols int, op string, window int, args []alph
 	if (op == "ts_min" || op == "ts_max") && x.column != nil && window > 1 {
 		return alphaExtrema(ctx, cols, window, op == "ts_max", x.column, out)
 	}
+	if op == "ts_rank" && x.column != nil && useRankTree(len(out)/cols, window) {
+		return alphaRollingRank(ctx, cols, window, x.column, out)
+	}
 	if err := alphaFill(ctx, out[:first], func(int) float64 { return math.NaN() }); err != nil {
 		return err
 	}
@@ -552,7 +584,7 @@ func alphaExtrema(ctx context.Context, cols, window int, maximum bool, column, o
 		index int
 		order uint64
 	}
-	// Each column appends at most once per session (at most 5,000 slots in a panel).
+	// Each column appends at most once per observation.
 	queue := make([]candidate, len(column)/cols)
 	var reverse uint64
 	if maximum {
@@ -616,8 +648,13 @@ func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
 	if !Finite(current) {
 		return math.NaN()
 	}
+	if op == "ts_rank" {
+		if x.column == nil {
+			return alphaRankValue(0, n, n)
+		}
+		return alphaScanRank(x.column, cols, n, i)
+	}
 	var sum, squares, mean, yMean, ySquares, covariance float64
-	var less, ties int
 	start := i - (n-1)*cols
 	for k, j := 1, start; k <= n; k, j = k+1, j+cols {
 		v := x.at(j)
@@ -629,12 +666,6 @@ func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
 			sum += v
 		case "ts_decay_linear":
 			sum += float64(k) * v
-		case "ts_rank":
-			if v < current {
-				less++
-			} else if v == current {
-				ties++
-			}
 		case "ts_std_dev", "ts_zscore", "ts_corr", "ts_covariance":
 			delta := v - mean
 			mean += delta / float64(k)
@@ -658,8 +689,6 @@ func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
 		return sum / float64(n)
 	case "ts_decay_linear":
 		return sum / (float64(n) * float64(n+1) / 2)
-	case "ts_rank":
-		return (float64(less) + float64(ties+1)/2) / float64(n)
 	case "ts_std_dev":
 		return math.Sqrt(squares / float64(n))
 	case "ts_zscore":

@@ -27,8 +27,19 @@ func (r nativeRow) string(key string) string {
 	return v
 }
 
+func (r nativeRow) integer(key string) int64 {
+	v, err := marketInteger(r[key])
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
 func (r nativeRow) decimal(key string) decimal.Decimal {
-	raw := strings.Trim(string(r[key]), `"`)
+	return nativeDecimal(strings.Trim(string(r[key]), `"`))
+}
+
+func nativeDecimal(raw string) decimal.Decimal {
 	if len(raw) > 48 {
 		return decimal.Zero
 	}
@@ -40,21 +51,37 @@ func (r nativeRow) decimal(key string) decimal.Decimal {
 }
 
 func (c *Client) okx(ctx context.Context, path string, query url.Values, to any) error {
+	data, err := c.okxPayload(ctx, path, query)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, to)
+}
+
+func (c *Client) okxPayload(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
 	var reply struct {
 		Code string
 		Msg  string
 		Data json.RawMessage
 	}
 	if err := c.get(ctx, okxAPI+path, query, &reply); err != nil {
-		return err
+		return nil, err
 	}
 	if reply.Code != "0" {
-		return fmt.Errorf("OKX %s: %s", reply.Code, reply.Msg)
+		return nil, fmt.Errorf("OKX %s: %s", reply.Code, reply.Msg)
 	}
-	return json.Unmarshal(reply.Data, to)
+	return reply.Data, nil
 }
 
 func (c *Client) deribit(ctx context.Context, path string, query url.Values, to any) error {
+	data, err := c.deribitPayload(ctx, path, query)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, to)
+}
+
+func (c *Client) deribitPayload(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
 	var reply struct {
 		Error *struct {
 			Code    int
@@ -63,12 +90,12 @@ func (c *Client) deribit(ctx context.Context, path string, query url.Values, to 
 		Result json.RawMessage
 	}
 	if err := c.get(ctx, deribitAPI+path, query, &reply); err != nil {
-		return err
+		return nil, err
 	}
 	if reply.Error != nil {
-		return fmt.Errorf("Deribit %d: %s", reply.Error.Code, reply.Error.Message)
+		return nil, fmt.Errorf("Deribit %d: %s", reply.Error.Code, reply.Error.Message)
 	}
-	return json.Unmarshal(reply.Result, to)
+	return reply.Result, nil
 }
 
 func normalizeContract(r nativeRow, venue, kind string) (engine.Instrument, bool) {
@@ -83,12 +110,12 @@ func normalizeContract(r nativeRow, venue, kind string) (engine.Instrument, bool
 		i.Quote, i.Size = i.Settle, r.decimal("ctVal").Mul(r.decimal("ctMult"))
 		i.QuantityStep, i.MinQty, i.Tick = r.decimal("lotSz"), r.decimal("minSz"), r.decimal("tickSz")
 		if kind == "future" {
-			i.Expiry = r.decimal("expTime").IntPart()
+			i.Expiry = r.integer("expTime")
 		}
 	} else {
 		i.NativeID, i.Base, i.Quote, i.Settle = r.string("instrument_name"), r.string("base_currency"), r.string("counter_currency"), r.string("settlement_currency")
 		i.Active, i.Linear = string(r["is_active"]) == "true", r.string("instrument_type") == "linear" && i.Settle == "USDC"
-		i.Size, i.Tick, i.Expiry = r.decimal("contract_size"), r.decimal("tick_size"), r.decimal("expiration_timestamp").IntPart()
+		i.Size, i.Tick, i.Expiry = r.decimal("contract_size"), r.decimal("tick_size"), r.integer("expiration_timestamp")
 		if r.string("kind") != kind || i.Size.Sign() <= 0 || strings.HasSuffix(i.NativeID, "-PERPETUAL") {
 			return i, false
 		}
@@ -209,7 +236,7 @@ func (c *Client) ContractQuote(ctx context.Context, i engine.Instrument) (engine
 	default:
 		return engine.ContractQuote{}, errors.New("unsupported derivative venue")
 	}
-	q := engine.ContractQuote{ID: i.ID, Bid: r.decimal(bid), Ask: r.decimal(ask), Timestamp: r.decimal(stamp).IntPart()}
+	q := engine.ContractQuote{ID: i.ID, Bid: r.decimal(bid), Ask: r.decimal(ask), Timestamp: r.integer(stamp)}
 	if i.Venue == "deribit" {
 		mark, index := r.decimal("mark_price"), r.decimal("index_price")
 		if mark.Sign() > 0 {
@@ -227,22 +254,34 @@ func (c *Client) ContractQuote(ctx context.Context, i engine.Instrument) (engine
 	return q, nil
 }
 
+type chartNumber float64
+
+func (n *chartNumber) UnmarshalJSON(raw []byte) error {
+	v, err := strconv.ParseFloat(string(raw), 64)
+	*n = chartNumber(v)
+	return err
+}
+
 func (c *Client) ContractHistory(ctx context.Context, i engine.Instrument) (model.History, error) {
 	if i.Kind == "option" {
 		return model.History{}, errors.New("public option candle history is unavailable")
 	}
 	end := time.Now()
-	var rows [][]json.RawMessage
-	if i.Venue == "okx" {
+	var bars []engine.Candle
+	var err error
+	switch i.Venue {
+	case "okx":
+		var rows [][]json.RawMessage
 		q := url.Values{"instId": {i.NativeID}, "bar": {"1H"}, "limit": {"150"}, "after": {strconv.FormatInt(end.UnixMilli(), 10)}}
 		if err := c.okx(ctx, "/market/candles", q, &rows); err != nil {
 			return model.History{}, err
 		}
-	} else {
+		bars, err = normalize(i.Venue, rows, time.Hour, end)
+	case "deribit":
 		var raw struct {
 			Status                         string
-			Ticks                          []int64
-			Open, High, Low, Close, Volume []float64
+			Ticks                          []json.Number
+			Open, High, Low, Close, Volume []chartNumber
 		}
 		q := url.Values{"instrument_name": {i.NativeID}, "resolution": {"60"},
 			"start_timestamp": {strconv.FormatInt(end.Add(-150*time.Hour).UnixMilli(), 10)}, "end_timestamp": {strconv.FormatInt(end.UnixMilli(), 10)}}
@@ -253,23 +292,26 @@ func (c *Client) ContractHistory(ctx context.Context, i engine.Instrument) (mode
 		if raw.Status != "ok" || len(raw.Open) != n || len(raw.High) != n || len(raw.Low) != n || len(raw.Close) != n || len(raw.Volume) != n {
 			return model.History{}, errors.New("invalid or empty derivative candle history")
 		}
+		bars = make([]engine.Candle, n)
 		for k := range raw.Ticks {
-			line, err := json.Marshal([]any{raw.Ticks[k], raw.Open[k], raw.High[k], raw.Low[k], raw.Close[k], raw.Volume[k]})
+			stamp, err := raw.Ticks[k].Int64()
 			if err != nil {
-				return model.History{}, err
+				return model.History{}, errors.New("invalid derivative candle timestamp")
 			}
-			var row []json.RawMessage
-			if err := json.Unmarshal(line, &row); err != nil {
-				return model.History{}, err
-			}
-			rows = append(rows, row)
+			bars[k] = engine.Candle{Timestamp: stamp, Open: float64(raw.Open[k]), High: float64(raw.High[k]), Low: float64(raw.Low[k]), Close: float64(raw.Close[k]), Volume: float64(raw.Volume[k])}
 		}
+		bars, err = completedCandles(bars, time.Hour, end)
+	default:
+		return model.History{}, errors.New("unsupported derivative venue")
 	}
-	bars, err := normalize(i.Venue, rows, time.Hour, end)
 	return model.History{Bars: bars, Source: i.Venue + " public REST"}, err
 }
 
 func (c *Client) Instrument(ctx context.Context, id string) (engine.Instrument, error) {
+	return c.instrument(ctx, id, nil)
+}
+
+func (c *Client) instrument(ctx context.Context, id string, source *engine.RuleSource) (engine.Instrument, error) {
 	venue, rest, ok := strings.Cut(id, ":")
 	kind, native, second := strings.Cut(rest, ":")
 	if !ok || !second || native == "" || len(native) > 100 ||
@@ -277,15 +319,24 @@ func (c *Client) Instrument(ctx context.Context, id string) (engine.Instrument, 
 		return engine.Instrument{}, errors.New("invalid native instrument identity")
 	}
 	var row nativeRow
+	var raw json.RawMessage
+	var endpoint string
+	var query url.Values
+	var err error
 	switch {
 	case venue == "okx" && (kind == "perpetual" || kind == "future"):
 		typ := "SWAP"
 		if kind == "future" {
 			typ = "FUTURES"
 		}
-		var rows []nativeRow
-		err := c.okx(ctx, "/public/instruments", url.Values{"instType": {typ}, "instId": {native}}, &rows)
+		query = url.Values{"instType": {typ}, "instId": {native}}
+		endpoint = okxAPI + "/public/instruments"
+		raw, err = c.okxPayload(ctx, "/public/instruments", query)
 		if err != nil {
+			return engine.Instrument{}, err
+		}
+		var rows []nativeRow
+		if err = json.Unmarshal(raw, &rows); err != nil {
 			return engine.Instrument{}, err
 		}
 		if len(rows) != 1 {
@@ -293,7 +344,13 @@ func (c *Client) Instrument(ctx context.Context, id string) (engine.Instrument, 
 		}
 		row = rows[0]
 	case venue == "deribit" && (kind == "option" || kind == "future"):
-		if err := c.deribit(ctx, "/get_instrument", url.Values{"instrument_name": {native}}, &row); err != nil {
+		query = url.Values{"instrument_name": {native}}
+		endpoint = deribitAPI + "/get_instrument"
+		raw, err = c.deribitPayload(ctx, "/get_instrument", query)
+		if err != nil {
+			return engine.Instrument{}, err
+		}
+		if err = json.Unmarshal(raw, &row); err != nil {
 			return engine.Instrument{}, err
 		}
 	default:
@@ -302,6 +359,9 @@ func (c *Client) Instrument(ctx context.Context, id string) (engine.Instrument, 
 	i, ok := normalizeContract(row, venue, kind)
 	if !ok || i.ID != id || !i.Active || i.Expiry != 0 && i.Expiry <= time.Now().UnixMilli() {
 		return engine.Instrument{}, errors.New("instrument is inactive, expired or mismatched")
+	}
+	if source != nil {
+		*source = observation(endpoint+"?"+query.Encode(), raw, time.Now().UnixMilli())
 	}
 	return i, nil
 }

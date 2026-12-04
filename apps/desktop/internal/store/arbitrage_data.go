@@ -123,8 +123,9 @@ func putRule(ctx context.Context, tx *sql.Tx, r engine.InstrumentRule) (model.Pu
 			if err != nil {
 				return model.PublishedRule{}, err
 			}
-			if datasetID(candidateRaw) == datasetID(priorRaw) {
-				return model.PublishedRule{Hash: datasetID(priorRaw), Rule: prior}, nil
+			priorHash := datasetID(priorRaw)
+			if datasetID(candidateRaw) == priorHash {
+				return model.PublishedRule{Hash: priorHash, Rule: prior}, nil
 			}
 			r.Version++
 		case errors.Is(err, sql.ErrNoRows):
@@ -156,14 +157,9 @@ func putRule(ctx context.Context, tx *sql.Tx, r engine.InstrumentRule) (model.Pu
 }
 
 func (s *Store) ArbRules(ctx context.Context, key string) ([]model.PublishedRule, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	result, err := arbRules(ctx, s.db, key)
-	if err != nil {
-		return nil, err
-	}
-	return result, s.LiveAllowed(ctx)
+	return readLocal(ctx, s, func() ([]model.PublishedRule, error) {
+		return arbRules(ctx, s.db, key)
+	})
 }
 
 type rowsQuery interface {
@@ -179,7 +175,7 @@ func arbRules(ctx context.Context, q rowsQuery, key string) ([]model.PublishedRu
 	out := []model.PublishedRule{}
 	for rows.Next() {
 		var r model.PublishedRule
-		var payload []byte
+		var payload sql.RawBytes
 		if err := rows.Scan(&r.Hash, &payload); err != nil {
 			return nil, err
 		}
@@ -191,7 +187,10 @@ func arbRules(ctx context.Context, q rowsQuery, key string) ([]model.PublishedRu
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) ArbDatasets(ctx context.Context) ([]model.ArbDataset, error) {
@@ -206,7 +205,10 @@ func (s *Store) ArbDataset(ctx context.Context, id string) (model.ArbDataset, []
 	if err != nil {
 		return meta, nil, err
 	}
-	return meta, events, s.LiveAllowed(ctx)
+	if err := s.LiveAllowed(ctx); err != nil {
+		return model.ArbDataset{}, nil, err
+	}
+	return meta, events, nil
 }
 
 func readArbDataset(ctx context.Context, q queryer, id string) (model.ArbDataset, []engine.MarketEvent, error) {
@@ -254,9 +256,12 @@ func (s *Store) RecordedOpportunities(ctx context.Context, id string, buy, sell 
 	if err != nil {
 		return model.OpportunityReport{}, err
 	}
+	if err := s.LiveAllowed(ctx); err != nil {
+		return model.OpportunityReport{}, err
+	}
 	return model.OpportunityReport{
 		EventDatasetInfo: meta.EventDatasetInfo, Provenance: meta.Quality.Provenance, Items: ops,
-	}, s.LiveAllowed(ctx)
+	}, nil
 }
 
 // DecodeArbEvidence accepts the portable capture envelope and bounds the input

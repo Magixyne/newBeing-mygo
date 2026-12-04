@@ -53,13 +53,17 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 	if limit < 2 || limit > 290 {
 		return model.History{}, errors.New("candle limit must be between 2 and 290")
 	}
+	now := time.Now()
 	if end.IsZero() {
-		end = time.Now()
+		end = now
 	}
-	if end.After(time.Now().Add(time.Second)) {
-		return model.History{}, errors.New("candle cutoff is in the future")
+	if end.Before(time.Unix(0, 0)) || end.After(now.Add(time.Second)) {
+		return model.History{}, errors.New("candle cutoff is outside the available time range")
 	}
-	base, quote, _ := strings.Cut(m.Symbol, "/")
+	if end.After(now) {
+		end = now
+	}
+	native := spotNative(m)
 	tf := model.Interval(m.Timeframe)
 	q := url.Values{}
 	var (
@@ -72,7 +76,7 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 	switch m.Exchange {
 	case "binance":
 		source = "Binance public REST"
-		q.Set("symbol", base+quote)
+		q.Set("symbol", native)
 		q.Set("interval", m.Timeframe)
 		q.Set("endTime", strconv.FormatInt(end.UnixMilli(), 10))
 		q.Set("limit", strconv.Itoa(limit+1))
@@ -82,25 +86,29 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 		q.Set("granularity", strconv.FormatInt(int64(tf/time.Second), 10))
 		q.Set("start", end.Add(-time.Duration(limit+2)*tf).UTC().Format(time.RFC3339))
 		q.Set("end", end.UTC().Format(time.RFC3339))
-		err = c.get(ctx, "https://api.exchange.coinbase.com/products/"+base+"-"+quote+"/candles", q, &rows)
+		err = c.get(ctx, "https://api.exchange.coinbase.com/products/"+native+"/candles", q, &rows)
 	case "okx":
 		source = "OKX public REST"
 		okxTF := strings.Replace(m.Timeframe, "h", "H", 1)
 		if m.Timeframe == "1d" {
 			okxTF = "1Dutc"
 		}
-		q.Set("instId", base+"-"+quote)
+		q.Set("instId", native)
 		q.Set("bar", okxTF)
-		q.Set("after", strconv.FormatInt(end.UnixMilli(), 10))
-		q.Set("limit", strconv.Itoa(limit+1))
+		cursor := end.UnixMilli()
+		pageCap := limit + 1
 		endpoint := "https://www.okx.com/api/v5/market/candles"
-		if end.Before(time.Now().Add(-2 * tf)) {
+		historical := end.Before(now.Add(-2 * tf))
+		if historical {
 			endpoint = "https://www.okx.com/api/v5/market/history-candles"
 			// The history endpoint caps pages at 100. Walk backward until
 			// enough rows have been fetched for the requested window.
-			q.Set("limit", "100")
+			pageCap = 100
 		}
 		for len(rows) < limit+1 {
+			count := min(pageCap, limit+1-len(rows))
+			q.Set("after", strconv.FormatInt(cursor, 10))
+			q.Set("limit", strconv.Itoa(count))
 			var payload struct {
 				Code string
 				Msg  string
@@ -120,29 +128,22 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 			if len(last) == 0 {
 				return model.History{}, errors.New("empty OKX OHLCV row")
 			}
-			stamp, parseErr := number(last[0])
+			stamp, parseErr := marketInteger(last[0])
 			if parseErr != nil {
 				return model.History{}, parseErr
 			}
-			previous, _ := strconv.ParseInt(q.Get("after"), 10, 64)
-			if int64(stamp) >= previous {
+			if stamp >= cursor {
 				return model.History{}, errors.New("OKX history cursor did not advance")
 			}
 			rows = append(rows, payload.Data...)
-			q.Set("after", strconv.FormatInt(int64(stamp), 10))
-			if !strings.HasSuffix(endpoint, "history-candles") || len(payload.Data) < 100 {
+			if !historical || len(payload.Data) < count {
 				break
 			}
+			cursor = stamp
 		}
 	case "kraken":
 		source = "Kraken public REST"
-		if base == "BTC" {
-			base = "XBT"
-		}
-		if quote == "BTC" {
-			quote = "XBT"
-		}
-		q.Set("pair", base+quote)
+		q.Set("pair", native)
 		q.Set("interval", strconv.FormatInt(int64(tf/time.Minute), 10))
 		q.Set("since", strconv.FormatInt(end.Add(-time.Duration(limit+2)*tf).Unix(), 10))
 		var payload struct {
@@ -154,12 +155,7 @@ func (c *Client) OHLCV(ctx context.Context, m engine.Market, limit int, end time
 			err = fmt.Errorf("Kraken: %s", strings.Join(payload.Error, ", "))
 		}
 		if err == nil {
-			for name, data := range payload.Result {
-				if name != "last" {
-					err = json.Unmarshal(data, &rows)
-					break
-				}
-			}
+			rows, err = krakenSeries(payload.Result)
 		}
 	}
 	if err != nil {
@@ -186,18 +182,50 @@ func number(raw json.RawMessage) (float64, error) {
 	return value, nil
 }
 
+func marketInteger(raw json.RawMessage) (int64, error) {
+	return strconv.ParseInt(strings.Trim(string(raw), `"`), 10, 64)
+}
+
+func krakenSeries(result map[string]json.RawMessage) ([][]json.RawMessage, error) {
+	var series json.RawMessage
+	for name, data := range result {
+		if name == "last" {
+			continue
+		}
+		if series != nil {
+			return nil, errors.New("unexpected Kraken market pairs")
+		}
+		series = data
+	}
+	if series == nil {
+		return nil, nil
+	}
+	var rows [][]json.RawMessage
+	if err := json.Unmarshal(series, &rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
 func normalize(exchange string, rows [][]json.RawMessage, tf time.Duration, end time.Time) ([]engine.Candle, error) {
-	order := [6]int{0, 1, 2, 3, 4, 5}
-	scale := 1.0
+	order := [5]int{1, 2, 3, 4, 5}
+	scale := int64(1)
 	switch exchange {
 	case "coinbaseexchange":
-		order, scale = [6]int{0, 3, 2, 1, 4, 5}, 1000
+		order, scale = [5]int{3, 2, 1, 4, 5}, 1000
 	case "kraken":
-		order, scale = [6]int{0, 1, 2, 3, 4, 6}, 1000
+		order, scale = [5]int{1, 2, 3, 4, 6}, 1000
 	}
 	bars := make([]engine.Candle, 0, len(rows))
 	for _, row := range rows {
-		var data [6]float64
+		if len(row) == 0 {
+			return nil, errors.New("incomplete OHLCV response")
+		}
+		stamp, err := marketInteger(row[0])
+		if err != nil || stamp < 0 || stamp > 9007199254740991/scale {
+			return nil, errors.New("invalid market-data timestamp")
+		}
+		var data [5]float64
 		for i, index := range order {
 			if index >= len(row) {
 				return nil, errors.New("incomplete OHLCV response")
@@ -208,20 +236,31 @@ func normalize(exchange string, rows [][]json.RawMessage, tf time.Duration, end 
 			}
 			data[i] = value
 		}
-		scaled := data[0] * scale
-		if scaled < 0 || scaled > 9007199254740991 || scaled != float64(int64(scaled)) {
-			return nil, errors.New("invalid market-data timestamp")
-		}
-		stamp := int64(scaled)
-		if stamp > end.UnixMilli()-tf.Milliseconds() || exchange == "okx" && len(row) > 8 && string(row[8]) != `"1"` {
+		if exchange == "okx" && len(row) > 8 && string(row[8]) != `"1"` {
 			continue
 		}
-		bar := engine.Candle{Timestamp: stamp, Open: data[1], High: data[2], Low: data[3], Close: data[4], Volume: data[5]}
+		bars = append(bars, engine.Candle{Timestamp: stamp * scale, Open: data[0], High: data[1], Low: data[2], Close: data[3], Volume: data[4]})
+	}
+	return completedCandles(bars, tf, end)
+}
+
+func completedCandles(bars []engine.Candle, tf time.Duration, end time.Time) ([]engine.Candle, error) {
+	step := tf.Milliseconds()
+	through := end.UnixMilli() - step
+	completed := bars[:0]
+	for _, bar := range bars {
 		if err := engine.ValidateBar(bar); err != nil {
 			return nil, err
 		}
-		bars = append(bars, bar)
+		if bar.Timestamp > through {
+			continue
+		}
+		if bar.Timestamp%step != 0 {
+			return nil, errors.New("OHLCV timestamp is off the UTC candle grid")
+		}
+		completed = append(completed, bar)
 	}
+	bars = completed
 	slices.SortFunc(bars, func(a, b engine.Candle) int {
 		switch {
 		case a.Timestamp < b.Timestamp:

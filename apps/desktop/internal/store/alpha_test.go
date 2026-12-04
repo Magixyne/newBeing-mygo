@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"math"
 	"slices"
@@ -57,16 +58,19 @@ func TestAlphaPersistenceAndReplayBarrier(t *testing.T) {
 		t.Fatalf("unexpected dataset discovery: %+v, %v", listed, err)
 	}
 
-	run, err := s.SaveAlphaRun(ctx, engine.AlphaRun{EngineVersion: engine.AlphaVersion, Input: engine.AlphaInput{DatasetID: summary.ID, Expression: "signal"}})
+	var run engine.AlphaRun
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
+		var err error
+		run, err = putAlphaRun(ctx, tx, engine.AlphaRun{
+			EngineVersion: engine.AlphaVersion,
+			Input:         engine.AlphaInput{DatasetID: summary.ID, Expression: "signal"},
+		})
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	runID := run.ID
-	run.ID = "supplied ID"
-	run, err = s.SaveAlphaRun(ctx, run)
-	if err != nil || run.ID != runID {
-		t.Fatalf("run save was not idempotent: %+v, %v", run, err)
-	}
 	legacy, found, err := s.AlphaReview(ctx, runID)
 	if err != nil || found || legacy.Run.ID != runID {
 		t.Fatalf("run saved without a review: %+v, found %t, %v", legacy, found, err)
@@ -143,11 +147,10 @@ func TestAlphaPersistenceAndReplayBarrier(t *testing.T) {
 	_, _, reviewErr := s.AlphaReview(ctx, runID)
 	_, poolErr := s.AlphaPool(ctx)
 	_, saveDatasetErr := s.SaveAlphaDataset(ctx, data)
-	_, saveRunErr := s.SaveAlphaRun(ctx, run)
 	_, saveReviewErr := s.SaveAlphaReview(ctx, review)
 	_, admitErr := s.AdmitAlpha(ctx, runID, "hypothesis", screen)
 	_, feedbackErr := s.RecordAlphaFeedback(ctx, runID, feedback)
-	for _, err := range []error{datasetErr, datasetsErr, runErr, runsErr, reviewErr, poolErr, saveDatasetErr, saveRunErr, saveReviewErr, admitErr, feedbackErr} {
+	for _, err := range []error{datasetErr, datasetsErr, runErr, runsErr, reviewErr, poolErr, saveDatasetErr, saveReviewErr, admitErr, feedbackErr} {
 		if !errors.Is(err, model.ErrReplay) {
 			t.Errorf("alpha operation bypassed active Replay: %v", err)
 		}
@@ -190,7 +193,9 @@ func TestAlphaPersistenceAndReplayBarrier(t *testing.T) {
 	if _, err := s.SaveAlphaDataset(ctx, frozen); err == nil {
 		t.Fatal("dataset retry accepted a tampered artifact")
 	}
-	if _, err := s.SaveAlphaRun(ctx, run); err == nil {
+	review.Run.ID = ""
+	review.Run.Input.Expression = "signal + 1"
+	if _, err := s.SaveAlphaReview(ctx, review); err == nil {
 		t.Fatal("run attached to a tampered dataset")
 	}
 }

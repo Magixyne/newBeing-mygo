@@ -29,12 +29,7 @@ func (s *Store) SaveSweep(ctx context.Context, data model.Dataset, result engine
 			return err
 		}
 		result.DatasetID, result.ID, result.CreatedAt = id, newID(), time.Now().UnixMilli()
-		payload, err := json.Marshal(result)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO desktop_sweeps VALUES (?,?,?,?)", result.ID, id, result.CreatedAt, payload)
-		return err
+		return putResearch(ctx, tx, "INSERT INTO desktop_sweeps VALUES (?,?,?,?)", result.ID, id, result.CreatedAt, result)
 	})
 	return result, err
 }
@@ -43,12 +38,16 @@ func putResult(ctx context.Context, tx *sql.Tx, datasetID string, result engine.
 	result.DatasetID = datasetID
 	result.ResultID = newID()
 	result.CreatedAt = time.Now().UnixMilli()
-	payload, err := json.Marshal(result)
+	return result, putResearch(ctx, tx, "INSERT INTO desktop_results VALUES (?,?,?,?)", result.ResultID, datasetID, result.CreatedAt, result)
+}
+
+func putResearch(ctx context.Context, tx *sql.Tx, insert, id, datasetID string, createdAt int64, value any) error {
+	payload, err := json.Marshal(value)
 	if err != nil {
-		return result, err
+		return err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO desktop_results VALUES (?,?,?,?)", result.ResultID, datasetID, result.CreatedAt, payload)
-	return result, err
+	_, err = tx.ExecContext(ctx, insert, id, datasetID, createdAt, payload)
+	return err
 }
 
 func (s *Store) Evaluation(ctx context.Context, id string) (engine.HoldoutResult, error) {
@@ -90,12 +89,7 @@ func (s *Store) SaveEvaluation(ctx context.Context, data model.Dataset, r engine
 			return err
 		}
 		r.ID, r.CreatedAt = newID(), time.Now().UnixMilli()
-		payload, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO desktop_evaluations VALUES (?,?,?,?)", r.ID, r.Input.DatasetID, r.CreatedAt, payload)
-		return err
+		return putResearch(ctx, tx, "INSERT INTO desktop_evaluations VALUES (?,?,?,?)", r.ID, r.Input.DatasetID, r.CreatedAt, r)
 	})
 	return r, err
 }

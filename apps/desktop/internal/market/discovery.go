@@ -81,26 +81,35 @@ func (c *Client) SearchSpot(ctx context.Context, venue, query string) ([]string,
 	for pair := range matches {
 		out = append(out, pair)
 	}
-	preferred := "/" + model.DefaultQuote(venue)
-	slices.SortFunc(out, func(a, b string) int {
-		score := func(pair string) int {
-			base, _, _ := strings.Cut(pair, "/")
-			if pair == q {
-				return 0
-			}
-			if base == q && strings.HasSuffix(pair, preferred) {
-				return 1
-			}
-			if base == q {
-				return 2
-			}
-			if strings.HasSuffix(pair, preferred) {
-				return 3
-			}
+	preferred := model.DefaultQuote(venue)
+	score := func(pair, base string) int {
+		switch {
+		case pair == q:
+			return 0
+		case base == q:
+			return 1
+		case q != "" && strings.HasPrefix(base, q):
+			return 2
+		case q != "" && strings.Contains(base, q):
+			return 3
+		default:
 			return 4
 		}
-		if sa, sb := score(a), score(b); sa != sb {
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		baseA, quoteA, _ := strings.Cut(a, "/")
+		baseB, quoteB, _ := strings.Cut(b, "/")
+		if sa, sb := score(a, baseA), score(b, baseB); sa != sb {
 			return sa - sb
+		}
+		if preferredA, preferredB := quoteA == preferred, quoteB == preferred; preferredA != preferredB {
+			if preferredA {
+				return -1
+			}
+			return 1
+		}
+		if len(baseA) != len(baseB) {
+			return len(baseA) - len(baseB)
 		}
 		return strings.Compare(a, b)
 	})
@@ -122,11 +131,14 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]model.Tra
 			return nil, err
 		}
 		for _, r := range rows {
-			side := "buy"
-			if string(r["isBuyerMaker"]) == "true" {
+			side := "unknown"
+			switch string(r["isBuyerMaker"]) {
+			case "false":
+				side = "buy"
+			case "true":
 				side = "sell"
 			}
-			prints = append(prints, model.TradePrint{Price: r.decimal("price"), Quantity: r.decimal("qty"), At: r.decimal("time").IntPart(), Side: side})
+			prints = append(prints, model.TradePrint{Price: r.decimal("price"), Quantity: r.decimal("qty"), At: r.integer("time"), Side: side})
 		}
 	case "okx":
 		q.Set("instId", native)
@@ -135,7 +147,14 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]model.Tra
 			return nil, err
 		}
 		for _, r := range rows {
-			prints = append(prints, model.TradePrint{Price: r.decimal("px"), Quantity: r.decimal("sz"), At: r.decimal("ts").IntPart(), Side: r.string("side")})
+			if r.string("instId") != native {
+				return nil, errors.New("mismatched OKX trade instrument")
+			}
+			side := r.string("side")
+			if side != "buy" && side != "sell" {
+				side = "unknown"
+			}
+			prints = append(prints, model.TradePrint{Price: r.decimal("px"), Quantity: r.decimal("sz"), At: r.integer("ts"), Side: side})
 		}
 	case "coinbaseexchange":
 		var rows []nativeRow
@@ -169,28 +188,27 @@ func (c *Client) RecentTrades(ctx context.Context, m engine.Market) ([]model.Tra
 		if len(output.Error) != 0 {
 			return nil, errors.New("Kraken trades unavailable")
 		}
-		for name, data := range output.Result {
-			if name == "last" {
-				continue
+		trades, err := krakenSeries(output.Result)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range trades {
+			if len(r) < 4 {
+				return nil, errors.New("malformed Kraken trade")
 			}
-			var trades [][]json.RawMessage
-			if err := json.Unmarshal(data, &trades); err != nil {
-				return nil, err
+			row := nativeRow{"px": r[0], "sz": r[1], "time": r[2], "side": r[3]}
+			side := "unknown"
+			switch row.string("side") {
+			case "b":
+				side = "buy"
+			case "s":
+				side = "sell"
 			}
-			for _, r := range trades {
-				if len(r) < 4 {
-					return nil, errors.New("malformed Kraken trade")
-				}
-				row := nativeRow{"px": r[0], "sz": r[1], "time": r[2], "side": r[3]}
-				side := "unknown"
-				switch row.string("side") {
-				case "b":
-					side = "buy"
-				case "s":
-					side = "sell"
-				}
-				prints = append(prints, model.TradePrint{Price: row.decimal("px"), Quantity: row.decimal("sz"), At: row.decimal("time").Shift(3).IntPart(), Side: side})
+			at := row.decimal("time").Shift(3).BigInt()
+			if !at.IsInt64() {
+				return nil, errors.New("invalid Kraken trade timestamp")
 			}
+			prints = append(prints, model.TradePrint{Price: row.decimal("px"), Quantity: row.decimal("sz"), At: at.Int64(), Side: side})
 		}
 	}
 	for _, p := range prints {

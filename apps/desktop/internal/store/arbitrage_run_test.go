@@ -2,16 +2,19 @@ package store
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
 	"github.com/SwufeFox/newBeing/desktop/internal/model"
 	"github.com/shopspring/decimal"
+	"modernc.org/sqlite"
 )
 
 func TestArbitrageCheckpointStressAndIndependentBooks(t *testing.T) {
@@ -352,4 +355,67 @@ func TestArbRunPublishesSummaryAndFillsAtomically(t *testing.T) {
 			t.Fatalf("limit %d did not paginate every committed fill exactly once: %v", limit, sources)
 		}
 	}
+}
+
+func TestArbReadsMaskResultWhenReplayStarts(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	draft, _ := arbPersistenceFixture(t, db)
+	spec, err := db.FreezeArb(ctx, draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RunArb(ctx, spec.ID, model.ArbRunOptions{StopAfter: 2}); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2024, 1, 8, 10, 0, 0, 0, time.UTC)
+	bars := make([]engine.Candle, 4)
+	for i := range bars {
+		bars[i] = engine.Candle{Timestamp: base.Add(time.Duration(i) * time.Minute).UnixMilli(), Open: 100, High: 110, Low: 90, Close: 102, Volume: 20}
+	}
+	data := model.Dataset{
+		Market:  engine.Market{Exchange: "binance", Symbol: "BTC/USDT", Timeframe: "1m"},
+		History: model.History{Source: "fixture", Bars: bars},
+	}
+	var replay engine.Replay
+	startReplay := func() error {
+		var err error
+		replay, err = db.StartReplay(ctx, data, base.Add(2*time.Minute))
+		return err
+	}
+	// The function runs inside the evidence SELECT's WAL snapshot. The Replay
+	// write uses another connection and commits before the SELECT returns its row.
+	function := "start_replay_" + newID()
+	if err := sqlite.RegisterScalarFunction(function, 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		return args[0], startReplay()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Driver registrations persist for the process, so release the fixture closure.
+	defer func() { startReplay = nil }()
+	// Newly opened connections receive the registered function.
+	db.db.SetMaxIdleConns(0)
+	if _, err := db.db.ExecContext(ctx, `ALTER TABLE desktop_arb_datasets RENAME TO dataset_fixture;
+		CREATE VIEW desktop_arb_datasets AS SELECT id, metadata, `+function+`(events) AS events FROM dataset_fixture`); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("dataset", func(t *testing.T) {
+		meta, events, err := db.ArbDataset(t.Context(), draft.DatasetID)
+		if !errors.Is(err, model.ErrReplay) || meta.ID != "" || events != nil {
+			t.Fatalf("Replay did not mask evidence: dataset %q, events %d, error %v", meta.ID, len(events), err)
+		}
+	})
+	if _, err := db.ReplayCommand(ctx, replay.ID, replay.Revision, model.ReplayCommand{Action: "finish"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("resume", func(t *testing.T) {
+		run, err := db.RunArb(t.Context(), spec.ID, model.ArbRunOptions{Resume: true})
+		if !errors.Is(err, model.ErrReplay) || run != (model.ArbRun{}) {
+			t.Fatalf("Replay did not mask the prior checkpoint: %+v, %v", run, err)
+		}
+	})
 }

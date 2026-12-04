@@ -12,21 +12,20 @@ import (
 
 	"github.com/SwufeFox/newBeing/desktop/internal/engine"
 	"github.com/SwufeFox/newBeing/desktop/internal/model"
-	"github.com/shopspring/decimal"
 )
 
 func (c *Client) Quote(ctx context.Context, m engine.Market) (model.Quote, error) {
 	if err := model.ValidateMarket(m); err != nil {
 		return model.Quote{}, err
 	}
-	base, quote, _ := strings.Cut(m.Symbol, "/")
+	native := spotNative(m)
 	q := url.Values{}
 	var source, bid, ask string
 	var nativeAt int64
 	switch m.Exchange {
 	case "binance":
 		source = "Binance public REST"
-		q.Set("symbol", base+quote)
+		q.Set("symbol", native)
 		var data struct{ BidPrice, AskPrice string }
 		if err := c.get(ctx, "https://data-api.binance.vision/api/v3/ticker/bookTicker", q, &data); err != nil {
 			return model.Quote{}, err
@@ -35,37 +34,29 @@ func (c *Client) Quote(ctx context.Context, m engine.Market) (model.Quote, error
 	case "coinbaseexchange":
 		source = "Coinbase Exchange public REST"
 		var data struct{ Bid, Ask string }
-		if err := c.get(ctx, "https://api.exchange.coinbase.com/products/"+base+"-"+quote+"/ticker", q, &data); err != nil {
+		if err := c.get(ctx, "https://api.exchange.coinbase.com/products/"+native+"/ticker", q, &data); err != nil {
 			return model.Quote{}, err
 		}
 		bid, ask = data.Bid, data.Ask
 	case "okx":
 		source = "OKX public REST"
-		q.Set("instId", base+"-"+quote)
-		var data struct {
-			Code, Msg string
-			Data      []struct{ BidPx, AskPx, TS string }
-		}
-		if err := c.get(ctx, "https://www.okx.com/api/v5/market/ticker", q, &data); err != nil {
+		q.Set("instId", native)
+		var rows []struct{ InstID, BidPx, AskPx, TS string }
+		if err := c.okx(ctx, "/market/ticker", q, &rows); err != nil {
 			return model.Quote{}, err
 		}
-		if data.Code != "0" || len(data.Data) != 1 {
-			return model.Quote{}, fmt.Errorf("OKX ticker unavailable: %s %s", data.Code, data.Msg)
+		if len(rows) != 1 || rows[0].InstID != native {
+			return model.Quote{}, errors.New("mismatched OKX spot quote")
 		}
-		bid, ask = data.Data[0].BidPx, data.Data[0].AskPx
-		nativeAt, _ = strconv.ParseInt(data.Data[0].TS, 10, 64)
-		if nativeAt <= 0 {
+		bid, ask = rows[0].BidPx, rows[0].AskPx
+		var err error
+		nativeAt, err = strconv.ParseInt(rows[0].TS, 10, 64)
+		if err != nil || nativeAt <= 0 {
 			return model.Quote{}, errors.New("OKX quote has no source timestamp")
 		}
 	case "kraken":
 		source = "Kraken public REST"
-		if base == "BTC" {
-			base = "XBT"
-		}
-		if quote == "BTC" {
-			quote = "XBT"
-		}
-		q.Set("pair", base+quote)
+		q.Set("pair", native)
 		var data struct {
 			Error  []string
 			Result map[string]struct{ A, B []json.RawMessage }
@@ -82,9 +73,8 @@ func (c *Client) Quote(ctx context.Context, m engine.Market) (model.Quote, error
 			}
 		}
 	}
-	b, bErr := decimal.NewFromString(bid)
-	a, aErr := decimal.NewFromString(ask)
-	if bErr != nil || aErr != nil || b.Sign() <= 0 || a.Sign() <= 0 || a.LessThan(b) {
+	b, a := nativeDecimal(bid), nativeDecimal(ask)
+	if b.Sign() <= 0 || a.LessThan(b) {
 		return model.Quote{}, errors.New("no valid public bid/ask")
 	}
 	at := time.Now()

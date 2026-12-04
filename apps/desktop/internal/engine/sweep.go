@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 
 	"github.com/shopspring/decimal"
 )
@@ -139,7 +138,8 @@ func SweepCandidates(params Parameters, input SweepInput) ([]Parameters, error) 
 	candidates := make([]Parameters, 0, 100)
 	for value, step, end := decimal.NewFromFloat(input.From), decimal.NewFromFloat(input.Step), decimal.NewFromFloat(input.To); !value.GreaterThan(end); value = value.Add(step) {
 		number := value.InexactFloat64()
-		if len(candidates) == 100 || slices.ContainsFunc(candidates, func(p Parameters) bool { return p.number(input.Parameter) == number }) {
+		// The exact grid is strictly ascending, so equal float values must be adjacent.
+		if n := len(candidates); n == 100 || n > 0 && candidates[n-1].number(input.Parameter) == number {
 			return nil, errors.New("sweep requires at most 100 distinct candidates at the requested precision")
 		}
 		p := maps.Clone(params)

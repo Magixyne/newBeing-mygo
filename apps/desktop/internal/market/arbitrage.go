@@ -89,7 +89,8 @@ func (c *Client) SpotRule(ctx context.Context, m engine.Market) (engine.Instrume
 		path = okxAPI + "/public/instruments"
 		q.Set("instType", "SPOT")
 		q.Set("instId", native)
-		if err := c.okx(ctx, "/public/instruments", q, &evidence); err != nil {
+		var err error
+		if evidence, err = c.okxPayload(ctx, "/public/instruments", q); err != nil {
 			return r, err
 		}
 		var rows []nativeRow
@@ -132,7 +133,7 @@ func (c *Client) SpotRule(ctx context.Context, m engine.Market) (engine.Instrume
 		for _, i := range doc.Result {
 			active = i.string("status") == "online" && i.string("altname") == native
 			r.MinimumQuantity, r.PriceTick = i.decimal("ordermin"), i.decimal("tick_size")
-			if n := i.decimal("lot_decimals").IntPart(); n >= 0 && n <= 12 && i["lot_decimals"] != nil {
+			if n, err := marketInteger(i["lot_decimals"]); err == nil && n >= 0 && n <= 12 {
 				r.QuantityStep = decimal.New(1, -int32(n))
 			}
 		}
@@ -211,8 +212,8 @@ func normalizeDepth(bids, asks [][]json.RawMessage) (engine.EventPayload, error)
 			if len(row) < 2 {
 				return out, errors.New("venue returned a malformed book level")
 			}
-			v := nativeRow{"price": row[0], "size": row[1]}
-			price, qty := v.decimal("price"), v.decimal("size")
+			price := nativeDecimal(strings.Trim(string(row[0]), `"`))
+			qty := nativeDecimal(strings.Trim(string(row[1]), `"`))
 			if price.Sign() <= 0 || qty.Sign() <= 0 {
 				return out, errors.New("venue returned an invalid depth price or quantity")
 			}
@@ -283,7 +284,7 @@ func (c *Client) DerivativeEvidence(ctx context.Context, i engine.Instrument) ([
 		var rows []nativeRow
 		if err := c.okx(ctx, "/public/mark-price", url.Values{"instType": {instType}, "instId": {i.NativeID}}, &rows); err == nil && len(rows) == 1 && rows[0].string("instId") == i.NativeID {
 			received = time.Now().UnixMilli()
-			price, ts := rows[0].decimal("markPx"), rows[0].decimal("ts").IntPart()
+			price, ts := rows[0].decimal("markPx"), rows[0].integer("ts")
 			if price.Sign() > 0 && ts > 0 && received-ts <= 30_000 && ts-received <= 5000 {
 				events = append(events, EventObservation{engine.EventPayload{Kind: "mark", Price: price}, received, &ts})
 			}
@@ -293,25 +294,17 @@ func (c *Client) DerivativeEvidence(ctx context.Context, i engine.Instrument) ([
 }
 
 func (c *Client) DerivativeRule(ctx context.Context, id string) (engine.Instrument, engine.InstrumentRule, error) {
-	i, err := c.Instrument(ctx, id)
+	var source engine.RuleSource
+	i, err := c.instrument(ctx, id, &source)
 	if err != nil {
 		return i, engine.InstrumentRule{}, err
 	}
 	if i.Kind == "option" || !i.Linear || i.Settle != i.Quote {
 		return i, engine.InstrumentRule{}, errors.New("event research requires a linear contract or spot instrument")
 	}
-	at := time.Now().UnixMilli()
-	raw, err := json.Marshal(i)
-	if err != nil {
-		return i, engine.InstrumentRule{}, err
-	}
-	endpoint := deribitAPI + "/get_instrument?instrument_name=" + url.QueryEscape(i.NativeID)
-	if i.Venue == "okx" {
-		endpoint = okxAPI + "/public/instruments?instId=" + url.QueryEscape(i.NativeID)
-	}
 	r := engine.InstrumentRule{Key: i.Venue + ":" + i.NativeID, Venue: i.Venue, Product: i.NativeID, Underlying: i.Base, Quote: i.Quote, Settle: i.Settle,
 		MarketType: i.Kind, QuantityUnit: "contract", Multiplier: i.Size, QuantityStep: i.QuantityStep, MinimumQuantity: i.MinQty, PriceTick: i.Tick,
-		Source: observation(endpoint, raw, at), EffectiveAt: at}
+		Source: source, EffectiveAt: source.ObservedAt}
 	if i.Expiry != 0 {
 		r.Expiry = &engine.ExpiryTerms{At: i.Expiry, Settlement: "cash"}
 	}

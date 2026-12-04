@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -148,14 +149,7 @@ func scanArbSpec(row rowScanner) (engine.ArbSpec, error) {
 }
 
 func (s *Store) ArbSpec(ctx context.Context, id string) (engine.ArbSpec, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return engine.ArbSpec{}, err
-	}
-	spec, err := readArbSpec(ctx, s.db, id)
-	if err != nil {
-		return spec, err
-	}
-	return spec, s.LiveAllowed(ctx)
+	return readLocal(ctx, s, func() (engine.ArbSpec, error) { return readArbSpec(ctx, s.db, id) })
 }
 func (s *Store) ArbSpecs(ctx context.Context) ([]engine.ArbSpec, error) {
 	return readLocalRows(ctx, s, scanArbSpec, selectArbSpecs+orderArbSpecs+` LIMIT 100`)
@@ -170,18 +164,8 @@ func selectArbSample(meta model.ArbDataset, events []engine.MarketEvent, sample 
 	if sample == nil || sample.StartAt < meta.StartAt || sample.EndAt > meta.EndAt || sample.EndAt <= sample.StartAt {
 		return nil, errors.New("sample must be an increasing interval inside the recorded dataset")
 	}
-	start, _ := slices.BinarySearchFunc(events, sample.StartAt, func(e engine.MarketEvent, t int64) int {
-		if e.ObservedAt < t {
-			return -1
-		}
-		return 1
-	})
-	end, _ := slices.BinarySearchFunc(events, sample.EndAt, func(e engine.MarketEvent, t int64) int {
-		if e.ObservedAt <= t {
-			return -1
-		}
-		return 1
-	})
+	start := sort.Search(len(events), func(i int) bool { return events[i].ObservedAt >= sample.StartAt })
+	end := sort.Search(len(events), func(i int) bool { return events[i].ObservedAt > sample.EndAt })
 	if start >= end {
 		return nil, errors.New("sample contains no recorded events")
 	}
@@ -208,14 +192,7 @@ func (s *Store) boundRules(ctx context.Context, spec engine.ArbSpec) (map[string
 }
 
 func (s *Store) ArbRun(ctx context.Context, id string) (model.ArbRun, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return model.ArbRun{}, err
-	}
-	r, err := readArbRun(ctx, s.db, id)
-	if err != nil {
-		return r, err
-	}
-	return r, s.LiveAllowed(ctx)
+	return readLocal(ctx, s, func() (model.ArbRun, error) { return readArbRun(ctx, s.db, id) })
 }
 
 func readArbRun(ctx context.Context, q queryer, id string) (model.ArbRun, error) {
@@ -236,38 +213,42 @@ func (s *Store) ArbRuns(ctx context.Context, limit int) ([]model.ArbRunSummary, 
 	if limit < 1 || limit > 100 {
 		return nil, errors.New("invalid run list limit")
 	}
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT spec_id,status,
-		coalesce(json_extract(CAST(payload AS TEXT),'$.eventCursor'),''),
-		json_extract(CAST(payload AS TEXT),'$.report.outcomeId')
-		FROM desktop_arb_runs ORDER BY rowid DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]model.ArbRunSummary, 0, limit)
-	for rows.Next() {
-		var r model.ArbRunSummary
-		if err := rows.Scan(&r.RunID, &r.Status, &r.EventCursor, &r.OutcomeID); err != nil {
+	return readLocal(ctx, s, func() ([]model.ArbRunSummary, error) {
+		rows, err := s.db.QueryContext(ctx, `SELECT spec_id,status,
+			coalesce(json_extract(CAST(payload AS TEXT),'$.eventCursor'),''),
+			json_extract(CAST(payload AS TEXT),'$.report.outcomeId')
+			FROM desktop_arb_runs ORDER BY rowid DESC LIMIT ?`, limit)
+		if err != nil {
 			return nil, err
 		}
-		items = append(items, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	return items, nil
+		defer rows.Close()
+		items := make([]model.ArbRunSummary, 0, limit)
+		for rows.Next() {
+			var r model.ArbRunSummary
+			if err := rows.Scan(&r.RunID, &r.Status, &r.EventCursor, &r.OutcomeID); err != nil {
+				return nil, err
+			}
+			items = append(items, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return items, nil
+	})
 }
 
 func (s *Store) RunArb(ctx context.Context, id string, options model.ArbRunOptions) (model.ArbRun, error) {
 	if options.StopAfter < 0 || options.CheckpointEvery < 0 {
 		return model.ArbRun{}, errors.New("checkpoint budget cannot be negative")
 	}
+	run, err := s.runArb(ctx, id, options)
+	if errors.Is(err, model.ErrReplay) {
+		return model.ArbRun{}, err
+	}
+	return run, err
+}
+
+func (s *Store) runArb(ctx context.Context, id string, options model.ArbRunOptions) (model.ArbRun, error) {
 	spec, err := s.ArbSpec(ctx, id)
 	if err != nil {
 		return model.ArbRun{}, err
@@ -567,6 +548,14 @@ func (s *Store) ArbComparison(ctx context.Context, id string, offset, limit int)
 	if offset < 0 || limit < 1 || limit > 100 {
 		return model.ArbComparison{}, errors.New("invalid stress page")
 	}
+	out, err := s.arbComparison(ctx, id, offset, limit)
+	if errors.Is(err, model.ErrReplay) {
+		return model.ArbComparison{}, err
+	}
+	return out, err
+}
+
+func (s *Store) arbComparison(ctx context.Context, id string, offset, limit int) (model.ArbComparison, error) {
 	spec, err := s.ArbSpec(ctx, id)
 	if err != nil {
 		return model.ArbComparison{}, err

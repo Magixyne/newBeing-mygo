@@ -97,10 +97,7 @@ func ApplyFill(p Portfolio, fill Fill) (Portfolio, Fill, error) {
 		if qty.GreaterThan(p.Base) {
 			return p, fill, errors.New("insufficient paper base balance")
 		}
-		allocated := p.Cost
-		if qty.LessThan(p.Base) {
-			allocated = p.Cost.Mul(qty).DivRound(p.Base, 8)
-		}
+		allocated := allocateCost(p.Cost, qty, p.Base, 8)
 		proceeds := notional.Sub(fill.Fee)
 		p.Quote = p.Quote.Add(proceeds)
 		p.Base = p.Base.Sub(qty)
@@ -110,6 +107,14 @@ func ApplyFill(p Portfolio, fill Fill) (Portfolio, Fill, error) {
 		return p, fill, errors.New("side must be buy or sell")
 	}
 	return p, fill, nil
+}
+
+func allocateCost(cost, quantity, held decimal.Decimal, places int32) decimal.Decimal {
+	if quantity.Equal(held) {
+		return cost
+	}
+	// The rounding quantum can exceed a fractional residual cost.
+	return decimal.Min(cost, cost.Mul(quantity).DivRound(held, places))
 }
 
 func buyQuantity(budget, price, fee decimal.Decimal) decimal.Decimal {

@@ -47,6 +47,17 @@ func (g *ResearchGate) release() {
 	}
 }
 
+func (s Service) acquireLiveResearch(ctx context.Context) error {
+	if err := s.Research.acquire(ctx); err != nil {
+		return err
+	}
+	err := s.DB.LiveAllowed(ctx)
+	if err != nil {
+		s.Research.release()
+	}
+	return err
+}
+
 type researchReader struct {
 	ctx context.Context
 	io.Reader
@@ -57,14 +68,6 @@ func (r researchReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.Reader.Read(p)
-}
-
-func (s Service) CaptureArb(ctx context.Context, in model.CaptureInput) (model.CaptureResult, error) {
-	if err := s.Research.acquire(ctx); err != nil {
-		return model.CaptureResult{}, err
-	}
-	defer s.Research.release()
-	return s.captureArb(ctx, in)
 }
 
 func (s Service) RunArb(ctx context.Context, id string, options model.ArbRunOptions) (model.ArbRun, error) {
@@ -100,13 +103,10 @@ func (s Service) FreezeArb(ctx context.Context, draft engine.ArbDraft) (engine.A
 }
 
 func (s Service) ImportArbDataset(ctx context.Context, source io.Reader) (model.ArbDataset, error) {
-	if err := s.Research.acquire(ctx); err != nil {
+	if err := s.acquireLiveResearch(ctx); err != nil {
 		return model.ArbDataset{}, err
 	}
 	defer s.Research.release()
-	if err := s.DB.LiveAllowed(ctx); err != nil {
-		return model.ArbDataset{}, err
-	}
 	events, rules, err := store.DecodeArbEvidence(researchReader{ctx, source})
 	if ctx.Err() != nil {
 		return model.ArbDataset{}, ctx.Err()

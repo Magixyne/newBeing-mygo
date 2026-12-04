@@ -2,7 +2,12 @@ package workstation
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,11 +20,29 @@ import (
 
 func TestReviewAlphaBackfillsLegacyRunAndReadsWhileBusy(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(t.TempDir())
+	dir := t.TempDir()
+	db, err := store.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	legacyDB, err := sql.Open("sqlite", filepath.Join(dir, "newbeing-v2.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyDB.Close()
+	seedLegacyRun := func(run engine.AlphaRun) string {
+		t.Helper()
+		payload, err := json.Marshal(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("sha256:%x", sha256.Sum256(payload))
+		if _, err := legacyDB.ExecContext(ctx, "INSERT INTO desktop_alpha_runs VALUES (?,?,?)", id, run.Input.DatasetID, payload); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
 	s := Service{DB: db, Research: NewResearchGate(1)}
 	data := engine.AlphaDataset{Name: "Scarce samples", Currency: "USD", Source: "fixture"}
 	base := time.Date(2024, 1, 8, 10, 0, 0, 0, time.UTC)
@@ -43,26 +66,20 @@ func TestReviewAlphaBackfillsLegacyRunAndReadsWhileBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := db.SaveAlphaRun(ctx, run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	review, err := s.ReviewAlpha(ctx, legacy.ID)
-	if err != nil || review.Run.ID != legacy.ID || review.SubUniverses["TOP1000"].Sessions != 3 || !strings.Contains(review.MissingSamples["TOP500"], "membership") || review.Screen.LocalPass {
+	legacyID := seedLegacyRun(run)
+	review, err := s.ReviewAlpha(ctx, legacyID)
+	if err != nil || review.Run.ID != legacyID || review.SubUniverses["TOP1000"].Sessions != 3 || !strings.Contains(review.MissingSamples["TOP500"], "membership") || review.Screen.LocalPass {
 		t.Fatalf("legacy review lost scarce-data evidence: %+v, %v", review, err)
 	}
 	in.Settings.FeeRate = 0.001
 	newReview, err := s.RunAlpha(ctx, in)
-	if err != nil || newReview.Run.ID == legacy.ID || newReview.Run.ID == "" {
+	if err != nil || newReview.Run.ID == legacyID || newReview.Run.ID == "" {
 		t.Fatalf("new run failed to publish: %+v, %v", newReview, err)
 	}
 
 	run.EngineVersion = "former-engine"
-	oldVersion, err := db.SaveAlphaRun(ctx, run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.ReviewAlpha(ctx, oldVersion.ID); err == nil || !strings.Contains(err.Error(), "engine version") {
+	oldVersionID := seedLegacyRun(run)
+	if _, err := s.ReviewAlpha(ctx, oldVersionID); err == nil || !strings.Contains(err.Error(), "engine version") {
 		t.Fatalf("version gate accepted an older engine: %v", err)
 	}
 	if err := s.Research.acquire(ctx); err != nil {

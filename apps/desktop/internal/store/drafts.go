@@ -33,12 +33,11 @@ func (s *Store) SaveDraft(ctx context.Context, d model.StrategyDraft) (model.Str
 	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		key := "draft:" + d.ID
 		prior, err := decode[model.StrategyDraft](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key=?", key))
-		switch {
-		case err == nil && d.Revision != prior.Revision:
-			return fmt.Errorf("draft version changed: %w", model.ErrConflict)
-		case errors.Is(err, sql.ErrNoRows) && d.Revision != 0:
-			return err
-		case err != nil && !errors.Is(err, sql.ErrNoRows):
+		if err == nil {
+			if d.Revision != prior.Revision {
+				return fmt.Errorf("draft version changed: %w", model.ErrConflict)
+			}
+		} else if d.Revision != 0 || !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		d.Revision++

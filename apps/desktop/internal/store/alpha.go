@@ -200,19 +200,6 @@ func putAlphaRun(ctx context.Context, tx *sql.Tx, run engine.AlphaRun) (engine.A
 	return getAlphaRun(ctx, tx, id)
 }
 
-func (s *Store) SaveAlphaRun(ctx context.Context, run engine.AlphaRun) (engine.AlphaRun, error) {
-	var frozen engine.AlphaRun
-	err := s.writeLive(ctx, func(tx *sql.Tx) error {
-		var err error
-		frozen, err = putAlphaRun(ctx, tx, run)
-		return err
-	})
-	if err != nil {
-		return engine.AlphaRun{}, err
-	}
-	return frozen, nil
-}
-
 func (s *Store) AlphaRun(ctx context.Context, id string) (engine.AlphaRun, error) {
 	return readLocal(ctx, s, func() (engine.AlphaRun, error) { return getAlphaRun(ctx, s.db, id) })
 }
@@ -352,7 +339,7 @@ func alphaPoolRunRows(ctx context.Context, tx *sql.Tx) ([]engine.AlphaRun, error
 	var runs []engine.AlphaRun
 	for rows.Next() {
 		var id, dataset string
-		var payload []byte
+		var payload sql.RawBytes
 		if err := rows.Scan(&id, &dataset, &payload); err != nil {
 			return nil, err
 		}

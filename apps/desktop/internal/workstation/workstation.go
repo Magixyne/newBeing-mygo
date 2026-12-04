@@ -33,10 +33,6 @@ func (s Service) History(ctx context.Context, m engine.Market, count int) (model
 	return model.Dataset{Market: m, History: history}, s.DB.LiveAllowed(ctx)
 }
 
-func (s Service) Backtest(ctx context.Context, m engine.Market, id string, p engine.Parameters, c engine.Config, count int) (engine.Result, error) {
-	return s.BacktestWindow(ctx, m, id, p, c, model.CandleWindow{Count: count})
-}
-
 func (s Service) Rerun(ctx context.Context, saved engine.Result) (engine.Result, error) {
 	if saved.Segment != "" {
 		return engine.Result{}, errors.New("rerun the original evaluation to preserve its training and holdout boundary")
@@ -90,11 +86,11 @@ func (s Service) ResearchHistory(ctx context.Context, m engine.Market, w model.C
 		}
 		return d, err
 	}
-	if err := s.DB.LiveAllowed(ctx); err != nil {
-		return model.Dataset{}, err
-	}
 	if w.Start.IsZero() && w.End.IsZero() && w.Count <= 290 {
 		return s.History(ctx, m, w.Count)
+	}
+	if err := s.DB.LiveAllowed(ctx); err != nil {
+		return model.Dataset{}, err
 	}
 	feed, ok := s.Feed.(interface {
 		OHLCVWindow(context.Context, engine.Market, int, time.Time, time.Time) (model.History, error)

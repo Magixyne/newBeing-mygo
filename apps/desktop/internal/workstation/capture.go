@@ -21,10 +21,11 @@ type evidenceFeed interface {
 	DerivativeEvidence(context.Context, engine.Instrument) ([]market.EventObservation, error)
 }
 
-func (s Service) captureArb(ctx context.Context, in model.CaptureInput) (model.CaptureResult, error) {
-	if err := s.DB.LiveAllowed(ctx); err != nil {
+func (s Service) CaptureArb(ctx context.Context, in model.CaptureInput) (model.CaptureResult, error) {
+	if err := s.acquireLiveResearch(ctx); err != nil {
 		return model.CaptureResult{}, err
 	}
+	defer s.Research.release()
 	f, ok := s.Feed.(evidenceFeed)
 	if !ok {
 		return model.CaptureResult{}, errors.New("public event feed unavailable")

@@ -12,6 +12,19 @@ import (
 	"github.com/SwufeFox/newBeing/desktop/internal/model"
 )
 
+type settingWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func putSetting(ctx context.Context, q settingWriter, key string, value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, "INSERT INTO desktop_settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", key, payload)
+	return err
+}
+
 func (s *Store) Preferences(ctx context.Context) (model.Preferences, error) {
 	p, err := decode[model.Preferences](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key='preferences'"))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -26,12 +39,7 @@ func (s *Store) SavePreferences(ctx context.Context, p model.Preferences) error 
 	if p.Inspector < 240 || p.Inspector > 500 || p.Watchlist < 140 || p.Watchlist > 280 {
 		return errors.New("invalid pane dimensions")
 	}
-	raw, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, "INSERT INTO desktop_settings VALUES ('preferences',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", raw)
-	return err
+	return putSetting(ctx, s.db, "preferences", p)
 }
 
 func defaultWatchlist(exchange string) []string {
@@ -98,23 +106,11 @@ func (s *Store) EditWatchlist(ctx context.Context, exchange, pair, action string
 		default:
 			return errors.New("unsupported watchlist change")
 		}
-		raw, err := json.Marshal(items)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO desktop_settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", "watchlist:"+exchange, raw)
-		return err
+		return putSetting(ctx, tx, "watchlist:"+exchange, items)
 	})
 	return items, err
 }
 
-func (s *Store) Navigation(ctx context.Context) (model.Navigation, error) {
-	n, err := decode[model.Navigation](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key='navigation'"))
-	if errors.Is(err, sql.ErrNoRows) {
-		return model.Navigation{}, nil
-	}
-	return n, err
-}
 func (s *Store) RequestNavigation(ctx context.Context, n model.Navigation) (model.Navigation, error) {
 	if n.Workspace == "backtest" {
 		n.Workspace = "research"
@@ -146,12 +142,7 @@ func (s *Store) RequestNavigation(ctx context.Context, n model.Navigation) (mode
 				return errors.New("saved result not found")
 			}
 		}
-		raw, err := json.Marshal(n)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO desktop_settings VALUES ('navigation',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", raw)
-		return err
+		return putSetting(ctx, tx, "navigation", n)
 	})
 	return n, err
 }

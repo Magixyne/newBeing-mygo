@@ -105,6 +105,9 @@ func (i Instrument) validate(o ContractOrder, now time.Time) error {
 		return errors.New("quantity violates native contract constraints")
 	}
 	tick := i.Tick
+	if tick.Sign() <= 0 {
+		return errors.New("invalid native price tick")
+	}
 	var threshold *decimal.Decimal
 	for _, step := range i.TickSteps {
 		if step.Size.Sign() <= 0 || step.Above.Sign() < 0 {
@@ -114,7 +117,7 @@ func (i Instrument) validate(o ContractOrder, now time.Time) error {
 			tick, threshold = step.Size, &step.Above
 		}
 	}
-	if tick.Sign() <= 0 || !o.Limit.Mod(tick).IsZero() {
+	if !o.Limit.Mod(tick).IsZero() {
 		return errors.New("price protection violates the native price tick")
 	}
 	return nil
@@ -127,7 +130,8 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 	if err := i.validate(o, now); err != nil {
 		return a, ContractFill{}, err
 	}
-	if q.ID != i.ID || q.Bid.Sign() <= 0 || q.Ask.LessThan(q.Bid) || now.UnixMilli()-q.Timestamp > 15_000 || q.Timestamp > now.UnixMilli() {
+	atMillis := now.UnixMilli()
+	if q.ID != i.ID || q.Bid.Sign() <= 0 || q.Ask.LessThan(q.Bid) || q.Timestamp <= 0 || q.Timestamp > atMillis || atMillis-q.Timestamp > 15_000 {
 		return a, ContractFill{}, errors.New("a fresh two-sided quote for this native instrument is required")
 	}
 	buy := (o.Action == "open") == (o.Side == "long")
@@ -150,7 +154,6 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 	fee := notional.Mul(a.FeeRate)
 	pnl := decimal.Zero
 	next := a
-	next.Positions = slices.Clone(a.Positions)
 	if o.Action == "open" {
 		margin := notional
 		if i.Kind != "option" {
@@ -160,6 +163,7 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 		if next.Available.Sign() < 0 {
 			return a, ContractFill{}, errors.New("insufficient balance for margin or premium and fees")
 		}
+		next.Positions = slices.Clone(a.Positions)
 		total := position.Quantity.Add(o.Quantity)
 		position.Entry = position.Entry.Mul(position.Quantity).Add(price.Mul(o.Quantity)).DivRound(total, 32)
 		position.Quantity, position.Margin = total, position.Margin.Add(margin)
@@ -172,16 +176,15 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 		if at < 0 || o.Quantity.GreaterThan(position.Quantity) {
 			return a, ContractFill{}, errors.New("close quantity exceeds the existing position")
 		}
-		released := position.Margin
-		if o.Quantity.LessThan(position.Quantity) {
-			released = released.Mul(o.Quantity).DivRound(position.Quantity, 32)
-		}
-		pnl = price.Sub(position.Entry).Mul(o.Quantity).Mul(i.Size)
-		if o.Side == "short" {
-			pnl = pnl.Neg()
-		}
+		released := allocateCost(position.Margin, o.Quantity, position.Quantity, 32)
 		returned := notional
-		if i.Kind != "option" {
+		if i.Kind == "option" {
+			pnl = returned.Sub(released)
+		} else {
+			pnl = price.Sub(position.Entry).Mul(o.Quantity).Mul(i.Size)
+			if o.Side == "short" {
+				pnl = pnl.Neg()
+			}
 			pnl = decimal.Max(pnl, released.Neg())
 			returned = released.Add(pnl)
 		}
@@ -189,6 +192,7 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 		if next.Available.Sign() < 0 {
 			return a, ContractFill{}, errors.New("insufficient settlement balance to pay closing fees")
 		}
+		next.Positions = slices.Clone(a.Positions)
 		position.Quantity, position.Margin = position.Quantity.Sub(o.Quantity), position.Margin.Sub(released)
 		if position.Quantity.IsZero() {
 			next.Positions = slices.Delete(next.Positions, at, at+1)
@@ -197,5 +201,5 @@ func ExecuteContract(a ContractAccount, i Instrument, q ContractQuote, o Contrac
 		}
 	}
 	next.PnL, next.Fees = a.PnL.Add(pnl), a.Fees.Add(fee)
-	return next, ContractFill{ContractOrder: o, Price: price, Fee: fee, PnL: pnl, Timestamp: now.UnixMilli()}, nil
+	return next, ContractFill{ContractOrder: o, Price: price, Fee: fee, PnL: pnl, Timestamp: atMillis}, nil
 }

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -149,4 +150,38 @@ func FuzzBacktestRejectsInvalidTimestamps(f *testing.F) {
 			t.Fatalf("backtest accepted invalid timestamps: %+v", bars)
 		}
 	})
+}
+
+// 61c0b36 covered distinct winning and losing trades after metric aggregation changed.
+func TestBacktestMetricsTrackGeneratedWinsAndLosses(t *testing.T) {
+	rng := rand.New(rand.NewPCG(494, 351))
+	market := Market{Exchange: "binance", Symbol: "BTC/USDT", Timeframe: "15m"}
+	params := Parameters{"lookback": 2.0, "thresholdPct": 25.0}
+	for sample := range 24 {
+		base := float64(64 + rng.IntN(128))
+		bars := executionCandles(0, intervalMillis, []float64{base, base, 2 * base, base, base, base, 2 * base, base, base})
+		winning, losing := 4*base, base/2
+		if sample%2 == 1 {
+			winning, losing = losing, winning
+		}
+		bars[4] = executionCandle(bars[4].Timestamp, winning, base)
+		bars[8] = executionCandle(bars[8].Timestamp, losing, base)
+		cfg := Config{InitialCapital: 10_000, PositionFraction: 0.25, FeeRate: 0.001}
+		got, err := Backtest(market, bars, "momentum-reversal", params, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Trades) != 2 {
+			t.Fatalf("sample %d: want two trades, got %+v", sample, got.Trades)
+		}
+		a, b := got.Trades[0], got.Trades[1]
+		gain, loss := max(a.NetPnL, b.NetPnL), min(a.NetPnL, b.NetPnL)
+		metrics := got.Metrics
+		if gain <= 0 || loss >= 0 || metrics.TradeCount != 2 || metrics.WinRate != 0.5 ||
+			metrics.ProfitFactor == nil || *metrics.ProfitFactor != gain/-loss ||
+			math.Abs(metrics.TotalFees-(a.Fees+b.Fees)) > 1e-9 ||
+			math.Abs(metrics.FinalEquity-(cfg.InitialCapital+gain+loss)) > 1e-8 {
+			t.Fatalf("sample %d: metrics %+v disagree with trades %+v", sample, metrics, got.Trades)
+		}
+	}
 }

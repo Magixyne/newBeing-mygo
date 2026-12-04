@@ -17,13 +17,10 @@ import (
 const alphaJSONLimit = 128 << 20
 
 func (s Service) ImportAlphaDataset(ctx context.Context, source io.Reader) (model.AlphaDatasetSummary, error) {
-	if err := s.Research.acquire(ctx); err != nil {
+	if err := s.acquireLiveResearch(ctx); err != nil {
 		return model.AlphaDatasetSummary{}, err
 	}
 	defer s.Research.release()
-	if err := s.DB.LiveAllowed(ctx); err != nil {
-		return model.AlphaDatasetSummary{}, err
-	}
 	limited := &io.LimitedReader{R: researchReader{ctx, source}, N: alphaJSONLimit + 1}
 	dec := json.NewDecoder(limited)
 	dec.DisallowUnknownFields()
@@ -57,13 +54,10 @@ func (s Service) SaveAlphaDataset(ctx context.Context, data engine.AlphaDataset)
 }
 
 func (s Service) CaptureAlphaDaily(ctx context.Context, in model.AlphaCapture) (model.AlphaDatasetSummary, error) {
-	if err := s.Research.acquire(ctx); err != nil {
+	if err := s.acquireLiveResearch(ctx); err != nil {
 		return model.AlphaDatasetSummary{}, err
 	}
 	defer s.Research.release()
-	if err := s.DB.LiveAllowed(ctx); err != nil {
-		return model.AlphaDatasetSummary{}, err
-	}
 	if len(in.Symbols) < 2 || len(in.Symbols) > 20 || in.Count < 2 || in.Count > model.MaxLatestBars {
 		return model.AlphaDatasetSummary{}, fmt.Errorf("choose 2–20 same-currency pairs and 2–%d completed daily candles", model.MaxLatestBars)
 	}
@@ -146,11 +140,7 @@ func (s Service) RunAlpha(ctx context.Context, in engine.AlphaInput) (model.Alph
 	if err != nil {
 		return model.AlphaReview{}, err
 	}
-	review, err := alphaReview(ctx, data, run)
-	if err != nil {
-		return model.AlphaReview{}, err
-	}
-	return s.DB.SaveAlphaReview(ctx, review)
+	return s.publishAlphaReview(ctx, data, run)
 }
 
 func (s Service) ReviewAlpha(ctx context.Context, id string) (model.AlphaReview, error) {
@@ -166,14 +156,10 @@ func (s Service) ReviewAlpha(ctx context.Context, id string) (model.AlphaReview,
 	if err != nil {
 		return model.AlphaReview{}, err
 	}
-	review, err = alphaReview(ctx, data, review.Run)
-	if err != nil {
-		return model.AlphaReview{}, err
-	}
-	return s.DB.SaveAlphaReview(ctx, review)
+	return s.publishAlphaReview(ctx, data, review.Run)
 }
 
-func alphaReview(ctx context.Context, data engine.AlphaDataset, run engine.AlphaRun) (model.AlphaReview, error) {
+func (s Service) publishAlphaReview(ctx context.Context, data engine.AlphaDataset, run engine.AlphaRun) (model.AlphaReview, error) {
 	out := model.AlphaReview{Run: run}
 	var subs map[string]engine.AlphaRun
 	if run.Input.Settings.Universe == "TOP3000" {
@@ -194,7 +180,10 @@ func alphaReview(ctx context.Context, data engine.AlphaDataset, run engine.Alpha
 		}
 	}
 	out.Screen = engine.ScreenAlpha(run, subs)
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return model.AlphaReview{}, err
+	}
+	return s.DB.SaveAlphaReview(ctx, out)
 }
 
 func (s Service) AdmitAlpha(ctx context.Context, id, hypothesis string) (model.AlphaPoolEntry, error) {
