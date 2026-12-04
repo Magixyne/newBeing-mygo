@@ -43,10 +43,7 @@ func (s *Store) OpenSharedSpot(ctx context.Context, exchange, quote string) (eng
 		return engine.SpotAccount{}, err
 	}
 	a := engine.NewSpotAccount(id, exchange, quote, time.Now().UnixMilli())
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		raw, err := json.Marshal(a)
 		if err != nil {
 			return err

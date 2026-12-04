@@ -16,14 +16,7 @@ func (s *Store) Drafts(ctx context.Context) ([]model.StrategyDraft, error) {
 	return readLocalList[model.StrategyDraft](ctx, s, "SELECT payload FROM desktop_settings WHERE key LIKE 'draft:%' ORDER BY key")
 }
 func (s *Store) Draft(ctx context.Context, id string) (model.StrategyDraft, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return model.StrategyDraft{}, err
-	}
-	d, err := decode[model.StrategyDraft](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key=?", "draft:"+id))
-	if err != nil {
-		return d, err
-	}
-	return d, s.LiveAllowed(ctx)
+	return readLocalJSON[model.StrategyDraft](ctx, s, "SELECT payload FROM desktop_settings WHERE key=?", "draft:"+id)
 }
 func (s *Store) SaveDraft(ctx context.Context, d model.StrategyDraft) (model.StrategyDraft, error) {
 	if strings.TrimSpace(d.Name) == "" || len(d.Name) > 160 || len(d.Source) > 64_000 || len(d.Description) > 1000 || len(d.Parameters) > 100 {
@@ -37,10 +30,7 @@ func (s *Store) SaveDraft(ctx context.Context, d model.StrategyDraft) (model.Str
 	}
 	d.Executable = false
 	d.Updated = time.Now().UnixMilli()
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		key := "draft:" + d.ID
 		prior, err := decode[model.StrategyDraft](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_settings WHERE key=?", key))
 		switch {

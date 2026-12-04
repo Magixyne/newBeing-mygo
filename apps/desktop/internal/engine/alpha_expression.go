@@ -291,7 +291,11 @@ func (p *alphaProgram) run(ctx context.Context, in alphaInputs, root int) ([]flo
 			}
 		case alphaTimeOp:
 			if step.op != "ts_delay" && step.op != "ts_delta" && !alphaScalarOperands(args) {
-				cost += int64(max(0, in.rows-step.window+1)*in.cols) * int64(step.window)
+				samples := int64(max(0, in.rows-step.window+1)*in.cols) * int64(step.window)
+				if step.op == "ts_min" || step.op == "ts_max" {
+					samples = min(samples, 2*int64(cells))
+				}
+				cost += samples
 			}
 		case alphaGroupOp, alphaSectionOp:
 			// Sorting costs up to a logarithmic number of comparisons per asset.
@@ -517,8 +521,15 @@ func alphaTime(ctx context.Context, cols int, op string, window int, args []alph
 		return alphaFill(ctx, out, func(int) float64 { return math.NaN() })
 	}
 	first := lag * cols
+	x := args[0]
+	if (op == "ts_min" || op == "ts_max") && x.column != nil && window > 1 {
+		return alphaExtrema(ctx, cols, window, op == "ts_max", x.column, out)
+	}
 	if err := alphaFill(ctx, out[:first], func(int) float64 { return math.NaN() }); err != nil {
 		return err
+	}
+	if op == "ts_min" || op == "ts_max" {
+		return alphaFill(ctx, out[first:], x.at)
 	}
 	if alphaScalarOperands(args) {
 		v := alphaTimeAt(cols, op, window, args, first)
@@ -532,6 +543,65 @@ func alphaTime(ctx context.Context, cols int, op string, window int, args []alph
 		out[i] = alphaFinite(alphaTimeAt(cols, op, window, args, i))
 	}
 	return ctx.Err()
+}
+
+// alphaExtrema keeps a monotone deque for one instrument. Each observation
+// enters once and leaves once, by expiration or domination.
+func alphaExtrema(ctx context.Context, cols, window int, maximum bool, column, out []float64) error {
+	type candidate struct {
+		index int
+		order uint64
+	}
+	// Each column appends at most once per session (at most 5,000 slots in a panel).
+	queue := make([]candidate, len(column)/cols)
+	var reverse uint64
+	if maximum {
+		reverse = ^uint64(0)
+	}
+	span := window * cols
+	missing := math.NaN()
+	visited := 0
+	for col := range cols {
+		head, tail := 0, 0
+		ready := span - cols + col
+		for i := col; i < len(column); i += cols {
+			if visited&alphaCancelMask == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			visited++
+			value := column[i]
+			if !Finite(value) {
+				head, tail = 0, 0
+				ready = i + span
+			} else {
+				if head != tail && queue[head].index == i-span {
+					head++
+				}
+				order := alphaExtremumOrder(value) ^ reverse
+				for head != tail && queue[tail-1].order >= order {
+					tail--
+				}
+				queue[tail] = candidate{i, order}
+				tail++
+			}
+			if i >= ready {
+				out[i] = column[queue[head].index]
+			} else {
+				out[i] = missing
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// Finite IEEE 754 values sort by their bits after inverting negative encodings
+// and moving positive encodings above them. This orders -0 before +0.
+func alphaExtremumOrder(v float64) uint64 {
+	bits := math.Float64bits(v)
+	mask := uint64(int64(bits)>>63) | (1 << 63)
+	return bits ^ mask
 }
 
 func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
@@ -548,7 +618,6 @@ func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
 	}
 	var sum, squares, mean, yMean, ySquares, covariance float64
 	var less, ties int
-	extreme := current
 	start := i - (n-1)*cols
 	for k, j := 1, start; k <= n; k, j = k+1, j+cols {
 		v := x.at(j)
@@ -560,10 +629,6 @@ func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
 			sum += v
 		case "ts_decay_linear":
 			sum += float64(k) * v
-		case "ts_min":
-			extreme = min(extreme, v)
-		case "ts_max":
-			extreme = max(extreme, v)
 		case "ts_rank":
 			if v < current {
 				less++
@@ -593,8 +658,6 @@ func alphaTimeAt(cols int, op string, n int, args []alphaValue, i int) float64 {
 		return sum / float64(n)
 	case "ts_decay_linear":
 		return sum / (float64(n) * float64(n+1) / 2)
-	case "ts_min", "ts_max":
-		return extreme
 	case "ts_rank":
 		return (float64(less) + float64(ties+1)/2) / float64(n)
 	case "ts_std_dev":

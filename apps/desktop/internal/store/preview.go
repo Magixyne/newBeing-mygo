@@ -60,10 +60,7 @@ func (s *Store) CreatePreview(ctx context.Context, m engine.Market, side string,
 	if err != nil {
 		return d, err
 	}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		price, err := previewPrice(&d, q, time.Now())
 		if err != nil {
 			return err
@@ -98,10 +95,7 @@ func (s *Store) Previews(ctx context.Context) ([]model.PaperPreview, error) {
 func (s *Store) ConfirmPreview(ctx context.Context, id string, quote model.Quote) (model.PaperPreview, engine.SpotAccount, error) {
 	var d model.PaperPreview
 	var account engine.SpotAccount
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		var err error
 		d, err = decode[model.PaperPreview](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_previews WHERE id=?", id))
 		if err != nil {
@@ -141,10 +135,7 @@ func (s *Store) ConfirmPreview(ctx context.Context, id string, quote model.Quote
 }
 
 func (s *Store) DismissPreview(ctx context.Context, id string) error {
-	return s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	return s.writeLive(ctx, func(tx *sql.Tx) error {
 		d, err := decode[model.PaperPreview](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_previews WHERE id=?", id))
 		if err != nil || d.Status != "prepared" {
 			return err

@@ -48,10 +48,7 @@ func (s *Store) OpenContractAccount(ctx context.Context, venue, settle string, c
 		return engine.ContractAccount{}, errors.New("invalid initial Paper balance")
 	}
 	account := engine.ContractAccount{Venue: venue, Settle: settle, Available: capital, FeeRate: decimal.New(1, -3), Positions: []engine.ContractPosition{}}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		bytes, err := json.Marshal(account)
 		if err != nil {
 			return err
@@ -72,10 +69,7 @@ func (s *Store) ContractFill(ctx context.Context, i engine.Instrument, q engine.
 	}
 	var account engine.ContractAccount
 	var fill engine.ContractFill
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		var err error
 		account, err = decode[engine.ContractAccount](tx.QueryRowContext(ctx, "SELECT payload FROM desktop_contract_accounts WHERE id=?", id))
 		if errors.Is(err, sql.ErrNoRows) {

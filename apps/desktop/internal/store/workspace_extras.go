@@ -67,10 +67,7 @@ func (s *Store) EditWatchlist(ctx context.Context, exchange, pair, action string
 		return nil, err
 	}
 	var items []string
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		var err error
 		items, err = readWatchlist(ctx, tx, exchange)
 		if err != nil {

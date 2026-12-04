@@ -44,10 +44,7 @@ func (s *Store) SaveArbEvidence(ctx context.Context, events []engine.MarketEvent
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		Quality:   engine.InspectArbEvents(events),
 	}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		for _, r := range rules {
 			if _, err := putRule(ctx, tx, r); err != nil {
 				return err
@@ -98,10 +95,7 @@ func boundEventDecimals(p engine.EventPayload) error {
 
 func (s *Store) PublishArbRule(ctx context.Context, r engine.InstrumentRule) (model.PublishedRule, error) {
 	var out model.PublishedRule
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		var err error
 		out, err = putRule(ctx, tx, r)
 		return err
@@ -236,33 +230,6 @@ func readArbDataset(ctx context.Context, q queryer, id string) (model.ArbDataset
 	}
 	meta.Quality = engine.InspectArbEvents(events)
 	return meta, events, nil
-}
-
-func readLocalList[T any](ctx context.Context, s *Store, query string, args ...any) ([]T, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []T{}
-	for rows.Next() {
-		var raw []byte
-		var item T
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(raw, &item); err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, s.LiveAllowed(ctx)
 }
 
 func (s *Store) RecordedOpportunities(ctx context.Context, id string, buy, sell *decimal.Decimal) (model.OpportunityReport, error) {

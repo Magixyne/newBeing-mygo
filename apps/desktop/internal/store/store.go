@@ -94,6 +94,16 @@ func (s *Store) write(ctx context.Context, do func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
+// writeLive checks Replay after acquiring the same writer lock as StartReplay.
+func (s *Store) writeLive(ctx context.Context, do func(*sql.Tx) error) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := liveAllowed(ctx, tx); err != nil {
+			return err
+		}
+		return do(tx)
+	})
+}
+
 type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
@@ -111,7 +121,11 @@ func liveAllowed(ctx context.Context, q queryer) error {
 
 func (s *Store) LiveAllowed(ctx context.Context) error { return liveAllowed(ctx, s.db) }
 
-func decode[T any](row *sql.Row) (T, error) {
+type rowScanner interface {
+	Scan(...any) error
+}
+
+func decode[T any](row rowScanner) (T, error) {
 	var value T
 	var payload []byte
 	if err := row.Scan(&payload); err != nil {
@@ -119,6 +133,50 @@ func decode[T any](row *sql.Row) (T, error) {
 	}
 	err := json.Unmarshal(payload, &value)
 	return value, err
+}
+
+func readLocal[T any](ctx context.Context, s *Store, read func() (T, error)) (T, error) {
+	var empty T
+	if err := s.LiveAllowed(ctx); err != nil {
+		return empty, err
+	}
+	value, err := read()
+	if barrier := s.LiveAllowed(ctx); barrier != nil {
+		return empty, barrier
+	}
+	return value, err
+}
+
+func readLocalJSON[T any](ctx context.Context, s *Store, query string, args ...any) (T, error) {
+	return readLocal(ctx, s, func() (T, error) {
+		return decode[T](s.db.QueryRowContext(ctx, query, args...))
+	})
+}
+
+func readLocalList[T any](ctx context.Context, s *Store, query string, args ...any) ([]T, error) {
+	return readLocalRows(ctx, s, decode[T], query, args...)
+}
+
+func readLocalRows[T any](ctx context.Context, s *Store, scan func(rowScanner) (T, error), query string, args ...any) ([]T, error) {
+	return readLocal(ctx, s, func() ([]T, error) {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		items := []T{}
+		for rows.Next() {
+			item, err := scan(rows)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return items, nil
+	})
 }
 
 func (s *Store) Market(ctx context.Context) (engine.Market, error) {
@@ -137,10 +195,7 @@ func (s *Store) SetMarket(ctx context.Context, m engine.Market) error {
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	return s.writeLive(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, "INSERT INTO desktop_settings VALUES ('market',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", payload)
 		return err
 	})
@@ -148,14 +203,30 @@ func (s *Store) SetMarket(ctx context.Context, m engine.Market) error {
 
 func datasetID(payload []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(payload)) }
 
+var errCandleDigest = errors.New("frozen candle dataset failed digest verification")
+
 func putDataset(ctx context.Context, tx *sql.Tx, data model.Dataset) (string, error) {
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return "", err
 	}
 	id := datasetID(payload)
-	_, err = tx.ExecContext(ctx, "INSERT INTO desktop_datasets VALUES (?,?) ON CONFLICT(id) DO NOTHING", id, payload)
-	return id, err
+	result, err := tx.ExecContext(ctx, "INSERT INTO desktop_datasets VALUES (?,?) ON CONFLICT(id) DO NOTHING", id, payload)
+	if err != nil {
+		return id, err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil || inserted == 1 {
+		return id, err
+	}
+	var unchanged bool
+	if err := tx.QueryRowContext(ctx, "SELECT CAST(payload AS BLOB)=? FROM desktop_datasets WHERE id=?", payload, id).Scan(&unchanged); err != nil {
+		return id, err
+	}
+	if !unchanged {
+		return id, errCandleDigest
+	}
+	return id, nil
 }
 
 func getDataset(ctx context.Context, q queryer, id string) (model.Dataset, error) {
@@ -164,7 +235,7 @@ func getDataset(ctx context.Context, q queryer, id string) (model.Dataset, error
 		return model.Dataset{}, err
 	}
 	if datasetID(payload) != id {
-		return model.Dataset{}, errors.New("frozen candle dataset failed digest verification")
+		return model.Dataset{}, errCandleDigest
 	}
 	var data model.Dataset
 	err := json.Unmarshal(payload, &data)
@@ -175,10 +246,7 @@ func (s *Store) SaveResult(ctx context.Context, data model.Dataset, result engin
 	if data.Market != result.Market {
 		return engine.Result{}, errors.New("result and dataset markets differ")
 	}
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		id, err := putDataset(ctx, tx, data)
 		if err != nil {
 			return err
@@ -190,41 +258,14 @@ func (s *Store) SaveResult(ctx context.Context, data model.Dataset, result engin
 }
 
 func (s *Store) Results(ctx context.Context) ([]engine.Result, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT payload FROM desktop_results
+	return readLocalList[engine.Result](ctx, s, `SELECT payload FROM desktop_results
 		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0)
 		AND json_extract(payload, '$.segment') IS NULL
 		ORDER BY created_at DESC, id DESC LIMIT 30`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	results := []engine.Result{}
-	for rows.Next() {
-		var payload []byte
-		var result engine.Result
-		if err := rows.Scan(&payload); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(payload, &result); err != nil {
-			return nil, err
-		}
-		results = append(results, result)
-	}
-	return results, rows.Err()
 }
 
 func (s *Store) ResearchDataset(ctx context.Context, id string) (model.Dataset, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return model.Dataset{}, err
-	}
-	data, err := getDataset(ctx, s.db, id)
-	if err != nil {
-		return model.Dataset{}, err
-	}
-	return data, s.LiveAllowed(ctx)
+	return readLocal(ctx, s, func() (model.Dataset, error) { return getDataset(ctx, s.db, id) })
 }
 
 func (s *Store) StartReplay(ctx context.Context, data model.Dataset, cutoff time.Time) (engine.Replay, error) {
@@ -252,10 +293,7 @@ func (s *Store) StartReplay(ctx context.Context, data model.Dataset, cutoff time
 	}
 	replay.ID = newID()
 	replay.Source = data.History.Source
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		id, err := putDataset(ctx, tx, data)
 		if err != nil {
 			return err

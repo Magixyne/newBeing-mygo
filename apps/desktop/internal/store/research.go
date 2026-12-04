@@ -12,35 +12,18 @@ import (
 )
 
 func (s *Store) Result(ctx context.Context, id string) (engine.Result, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return engine.Result{}, err
-	}
-	result, err := decode[engine.Result](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_results WHERE id=?", id))
-	if err != nil {
-		return engine.Result{}, err
-	}
-	return result, s.LiveAllowed(ctx)
+	return readLocalJSON[engine.Result](ctx, s, "SELECT payload FROM desktop_results WHERE id=?", id)
 }
 
 func (s *Store) Sweep(ctx context.Context, id string) (engine.SweepResult, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return engine.SweepResult{}, err
-	}
-	result, err := decode[engine.SweepResult](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_sweeps WHERE id=?", id))
-	if err != nil {
-		return engine.SweepResult{}, err
-	}
-	return result, s.LiveAllowed(ctx)
+	return readLocalJSON[engine.SweepResult](ctx, s, "SELECT payload FROM desktop_sweeps WHERE id=?", id)
 }
 
 func (s *Store) SaveSweep(ctx context.Context, data model.Dataset, result engine.SweepResult) (engine.SweepResult, error) {
 	if data.Market != result.Market {
 		return engine.SweepResult{}, errors.New("sweep and dataset markets differ")
 	}
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		id, err := putDataset(ctx, tx, data)
 		if err != nil {
 			return err
@@ -69,14 +52,7 @@ func putResult(ctx context.Context, tx *sql.Tx, datasetID string, result engine.
 }
 
 func (s *Store) Evaluation(ctx context.Context, id string) (engine.HoldoutResult, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return engine.HoldoutResult{}, err
-	}
-	saved, err := decode[engine.HoldoutResult](s.db.QueryRowContext(ctx, "SELECT payload FROM desktop_evaluations WHERE id=?", id))
-	if err != nil {
-		return saved, err
-	}
-	return saved, s.LiveAllowed(ctx)
+	return readLocalJSON[engine.HoldoutResult](ctx, s, "SELECT payload FROM desktop_evaluations WHERE id=?", id)
 }
 
 func (s *Store) SaveEvaluation(ctx context.Context, data model.Dataset, r engine.HoldoutResult) (engine.HoldoutResult, error) {
@@ -84,10 +60,7 @@ func (s *Store) SaveEvaluation(ctx context.Context, data model.Dataset, r engine
 		r.Test.End != len(data.History.Bars) || r.Test.End-r.Test.Start < 2 || r.Holdout.Market != data.Market {
 		return engine.HoldoutResult{}, errors.New("evaluation and candle segments do not match")
 	}
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		segment := func(from, to int) (string, error) {
 			slice := data
 			slice.History.Bars = data.History.Bars[from:to]

@@ -22,10 +22,7 @@ func (s *Store) FreezeArb(ctx context.Context, draft engine.ArbDraft) (engine.Ar
 		return engine.ArbSpec{}, errors.New("hypothesis must have 10–1000 characters")
 	}
 	var spec engine.ArbSpec
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		meta, events, err := readArbDataset(ctx, tx, draft.DatasetID)
 		if err != nil {
 			return err
@@ -40,6 +37,7 @@ func (s *Store) FreezeArb(ctx context.Context, draft engine.ArbDraft) (engine.Ar
 			return err
 		}
 		if len(draft.InstrumentKeys) == 0 {
+			draft.InstrumentKeys = nil
 			for _, leg := range draft.Legs {
 				draft.InstrumentKeys = append(draft.InstrumentKeys, leg.Instrument)
 			}
@@ -48,6 +46,8 @@ func (s *Store) FreezeArb(ctx context.Context, draft engine.ArbDraft) (engine.Ar
 					draft.InstrumentKeys = append(draft.InstrumentKeys, inventory.Instrument)
 				}
 			}
+		} else {
+			draft.InstrumentKeys = slices.Clone(draft.InstrumentKeys)
 		}
 		slices.Sort(draft.InstrumentKeys)
 		draft.InstrumentKeys = slices.Compact(draft.InstrumentKeys)
@@ -116,16 +116,32 @@ func putArbSpec(ctx context.Context, tx *sql.Tx, spec engine.ArbSpec) (engine.Ar
 	return spec, err
 }
 
+const selectArbSpecs = `SELECT s.id, s.parent_id, s.dataset_id, s.created_at, s.payload FROM desktop_arb_specs s`
+
+// Dropping the final Z makes canonical UTC RFC3339Nano timestamps sort chronologically.
+const orderArbSpecs = ` ORDER BY rtrim(s.created_at,'Z') DESC,s.id`
+
 func readArbSpec(ctx context.Context, q queryer, id string) (engine.ArbSpec, error) {
-	spec, err := decode[engine.ArbSpec](q.QueryRowContext(ctx, "SELECT payload FROM desktop_arb_specs WHERE id=?", id))
-	if err != nil {
+	return scanArbSpec(q.QueryRowContext(ctx, selectArbSpecs+` WHERE s.id=?`, id))
+}
+
+func scanArbSpec(row rowScanner) (engine.ArbSpec, error) {
+	var id, dataset, created string
+	var parent sql.NullString
+	var payload []byte
+	var spec engine.ArbSpec
+	if err := row.Scan(&id, &parent, &dataset, &created, &payload); err != nil {
+		return spec, err
+	}
+	if err := json.Unmarshal(payload, &spec); err != nil {
 		return spec, err
 	}
 	hash, err := identifyArbSpec(spec)
 	if err != nil {
 		return spec, err
 	}
-	if hash != id || spec.ID != id {
+	if hash != id || spec.ID != id || spec.DatasetID != dataset || spec.CreatedAt != created ||
+		(spec.ParentID != nil) != parent.Valid || parent.Valid && *spec.ParentID != parent.String {
 		return spec, errors.New("frozen experiment fails its digest validation")
 	}
 	return spec, nil
@@ -142,13 +158,12 @@ func (s *Store) ArbSpec(ctx context.Context, id string) (engine.ArbSpec, error) 
 	return spec, s.LiveAllowed(ctx)
 }
 func (s *Store) ArbSpecs(ctx context.Context) ([]engine.ArbSpec, error) {
-	return readLocalList[engine.ArbSpec](ctx, s, "SELECT payload FROM desktop_arb_specs ORDER BY created_at DESC LIMIT 100")
+	return readLocalRows(ctx, s, scanArbSpec, selectArbSpecs+orderArbSpecs+` LIMIT 100`)
 }
 
 func (s *Store) ArbBaselines(ctx context.Context) ([]engine.ArbSpec, error) {
-	return readLocalList[engine.ArbSpec](ctx, s, `SELECT payload FROM desktop_arb_specs
-		WHERE json_extract(CAST(payload AS TEXT),'$.stressScenario') IS NULL
-		ORDER BY created_at DESC,id LIMIT 100`)
+	return readLocalRows(ctx, s, scanArbSpec, selectArbSpecs+`
+		WHERE json_extract(CAST(s.payload AS TEXT),'$.stressScenario') IS NULL`+orderArbSpecs+` LIMIT 100`)
 }
 
 func selectArbSample(meta model.ArbDataset, events []engine.MarketEvent, sample *engine.Sample) ([]engine.MarketEvent, error) {
@@ -369,10 +384,7 @@ func (s *Store) putArbRun(ctx context.Context, run *model.ArbRun, fills []engine
 	if err != nil {
 		return err
 	}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		revision := run.Revision + 1
 		result, err := tx.ExecContext(ctx, `INSERT INTO desktop_arb_runs VALUES (?,?,?,?) ON CONFLICT(spec_id)
 			DO UPDATE SET revision=excluded.revision,status=excluded.status,payload=excluded.payload
@@ -525,10 +537,7 @@ func (s *Store) RunArbStress(ctx context.Context, id string, input engine.ArbStr
 	if _, err := engine.NewArbEngine(spec, rules, meta.Quality.HasDepth); err != nil {
 		return model.ArbStressResult{}, err
 	}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		var err error
 		spec, err = putArbSpec(ctx, tx, spec)
 		return err
@@ -574,9 +583,9 @@ func (s *Store) ArbComparison(ctx context.Context, id string, offset, limit int)
 		return model.ArbComparison{}, errors.New("baseline report is unavailable")
 	}
 	out := model.ArbComparison{Baseline: base.Report, Scenarios: []model.ArbStressResult{}}
-	children, err := readLocalList[engine.ArbSpec](ctx, s, `SELECT s.payload FROM desktop_arb_specs s JOIN desktop_arb_runs r ON r.spec_id=s.id
-		WHERE s.parent_id=? AND r.status NOT IN ('running','paused') AND json_extract(s.payload,'$.stressScenario') IS NOT NULL
-		ORDER BY s.created_at DESC,s.id LIMIT ? OFFSET ?`, baselineID, limit+1, offset)
+	children, err := readLocalRows(ctx, s, scanArbSpec, selectArbSpecs+` JOIN desktop_arb_runs r ON r.spec_id=s.id
+		WHERE s.parent_id=? AND r.status NOT IN ('running','paused') AND json_extract(CAST(s.payload AS TEXT),'$.stressScenario') IS NOT NULL`+
+		orderArbSpecs+` LIMIT ? OFFSET ?`, baselineID, limit+1, offset)
 	if err != nil {
 		return out, err
 	}

@@ -86,10 +86,7 @@ func (s *Store) SaveAlphaDataset(ctx context.Context, data engine.AlphaDataset) 
 		return model.AlphaDatasetSummary{}, err
 	}
 	id := datasetID(payload)
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err = s.writeLive(ctx, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, "INSERT INTO desktop_alpha_datasets VALUES (?,?) ON CONFLICT(id) DO NOTHING", id, payload)
 		if err != nil {
 			return err
@@ -108,46 +105,19 @@ func (s *Store) SaveAlphaDataset(ctx context.Context, data engine.AlphaDataset) 
 }
 
 func (s *Store) AlphaDataset(ctx context.Context, id string) (engine.AlphaDataset, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return engine.AlphaDataset{}, err
-	}
-	data, err := getAlphaDataset(ctx, s.db, id)
-	if barrier := s.LiveAllowed(ctx); barrier != nil {
-		return engine.AlphaDataset{}, barrier
-	}
-	return data, err
+	return readLocal(ctx, s, func() (engine.AlphaDataset, error) { return getAlphaDataset(ctx, s.db, id) })
 }
 
 func (s *Store) AlphaDatasets(ctx context.Context) ([]model.AlphaDatasetSummary, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, payload FROM desktop_alpha_datasets
-		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0) ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	summaries := []model.AlphaDatasetSummary{}
-	for rows.Next() {
+	return readLocalRows(ctx, s, func(row rowScanner) (model.AlphaDatasetSummary, error) {
 		var id string
 		var payload sql.RawBytes
-		if err := rows.Scan(&id, &payload); err != nil {
-			return nil, err
+		if err := row.Scan(&id, &payload); err != nil {
+			return model.AlphaDatasetSummary{}, err
 		}
-		summary, err := s.alphaCatalog.summary(id, payload)
-		if err != nil {
-			return nil, err
-		}
-		summaries = append(summaries, summary)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	return summaries, nil
+		return s.alphaCatalog.summary(id, payload)
+	}, `SELECT id, payload FROM desktop_alpha_datasets
+		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0) ORDER BY id`)
 }
 
 type alphaCatalog struct {
@@ -232,10 +202,7 @@ func putAlphaRun(ctx context.Context, tx *sql.Tx, run engine.AlphaRun) (engine.A
 
 func (s *Store) SaveAlphaRun(ctx context.Context, run engine.AlphaRun) (engine.AlphaRun, error) {
 	var frozen engine.AlphaRun
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		var err error
 		frozen, err = putAlphaRun(ctx, tx, run)
 		return err
@@ -247,53 +214,30 @@ func (s *Store) SaveAlphaRun(ctx context.Context, run engine.AlphaRun) (engine.A
 }
 
 func (s *Store) AlphaRun(ctx context.Context, id string) (engine.AlphaRun, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return engine.AlphaRun{}, err
-	}
-	run, err := getAlphaRun(ctx, s.db, id)
-	if barrier := s.LiveAllowed(ctx); barrier != nil {
-		return engine.AlphaRun{}, barrier
-	}
-	return run, err
+	return readLocal(ctx, s, func() (engine.AlphaRun, error) { return getAlphaRun(ctx, s.db, id) })
 }
 
 func (s *Store) AlphaRuns(ctx context.Context) ([]model.AlphaRunSummary, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, dataset_id, payload FROM desktop_alpha_runs
-		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0) ORDER BY rowid DESC LIMIT 50`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	runs := []model.AlphaRunSummary{}
-	for rows.Next() {
+	return readLocalRows(ctx, s, func(row rowScanner) (model.AlphaRunSummary, error) {
 		var id, dataset string
-		var payload []byte
-		if err := rows.Scan(&id, &dataset, &payload); err != nil {
-			return nil, err
+		var payload sql.RawBytes
+		if err := row.Scan(&id, &dataset, &payload); err != nil {
+			return model.AlphaRunSummary{}, err
 		}
 		if datasetID(payload) != id {
-			return nil, errors.New("frozen alpha run failed digest verification")
+			return model.AlphaRunSummary{}, errors.New("frozen alpha run failed digest verification")
 		}
 		var summary model.AlphaRunSummary
 		if err := json.Unmarshal(payload, &summary); err != nil {
-			return nil, err
+			return model.AlphaRunSummary{}, err
 		}
 		if summary.ID != "" || summary.Input.DatasetID != dataset {
-			return nil, errors.New("frozen alpha run has inconsistent identity metadata")
+			return model.AlphaRunSummary{}, errors.New("frozen alpha run has inconsistent identity metadata")
 		}
 		summary.ID = id
-		runs = append(runs, summary)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	return runs, nil
+		return summary, nil
+	}, `SELECT id, dataset_id, payload FROM desktop_alpha_runs
+		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0) ORDER BY rowid DESC LIMIT 50`)
 }
 
 type alphaReviewArtifact struct {
@@ -319,10 +263,7 @@ func decodeAlphaReview(run engine.AlphaRun, digest string, payload []byte) (mode
 
 // SaveAlphaReview publishes the run and its review together. The first review for a run is immutable.
 func (s *Store) SaveAlphaReview(ctx context.Context, review model.AlphaReview) (model.AlphaReview, error) {
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		if review.Run.EngineVersion != engine.AlphaVersion {
 			return errors.New("this AlphaLab run uses a different engine version")
 		}
@@ -426,10 +367,7 @@ func alphaPoolRunRows(ctx context.Context, tx *sql.Tx) ([]engine.AlphaRun, error
 
 func (s *Store) AdmitAlpha(ctx context.Context, runID, hypothesis string, screen engine.AlphaScreen) (model.AlphaPoolEntry, error) {
 	var entry model.AlphaPoolEntry
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		run, err := getAlphaRun(ctx, tx, runID)
 		if err != nil {
 			return err
@@ -475,48 +413,29 @@ func (s *Store) AdmitAlpha(ctx context.Context, runID, hypothesis string, screen
 }
 
 func (s *Store) AlphaPool(ctx context.Context) ([]model.AlphaPoolEntry, error) {
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.run_id, r.dataset_id, r.payload, p.payload FROM desktop_alpha_pool p
-		JOIN desktop_alpha_runs r ON r.id=p.run_id
-		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0) ORDER BY p.run_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	entries := []model.AlphaPoolEntry{}
-	for rows.Next() {
+	return readLocalRows(ctx, s, func(row rowScanner) (model.AlphaPoolEntry, error) {
 		var id, dataset string
-		var runPayload, poolPayload []byte
-		if err := rows.Scan(&id, &dataset, &runPayload, &poolPayload); err != nil {
-			return nil, err
+		var runPayload, poolPayload sql.RawBytes
+		if err := row.Scan(&id, &dataset, &runPayload, &poolPayload); err != nil {
+			return model.AlphaPoolEntry{}, err
 		}
 		run, err := decodeAlphaRun(id, dataset, runPayload)
 		if err != nil {
-			return nil, err
+			return model.AlphaPoolEntry{}, err
 		}
 		var admission alphaAdmission
 		if err := json.Unmarshal(poolPayload, &admission); err != nil {
-			return nil, err
+			return model.AlphaPoolEntry{}, err
 		}
-		entries = append(entries, admission.entry(run))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.LiveAllowed(ctx); err != nil {
-		return nil, err
-	}
-	return entries, nil
+		return admission.entry(run), nil
+	}, `SELECT p.run_id, r.dataset_id, r.payload, p.payload FROM desktop_alpha_pool p
+		JOIN desktop_alpha_runs r ON r.id=p.run_id
+		WHERE NOT EXISTS (SELECT 1 FROM desktop_replays WHERE finished=0) ORDER BY p.run_id`)
 }
 
 func (s *Store) RecordAlphaFeedback(ctx context.Context, runID string, feedback model.AlphaFeedback) (model.AlphaPoolEntry, error) {
 	var entry model.AlphaPoolEntry
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		if err := liveAllowed(ctx, tx); err != nil {
-			return err
-		}
+	err := s.writeLive(ctx, func(tx *sql.Tx) error {
 		if strings.TrimSpace(feedback.Status) == "" {
 			return errors.New("alpha feedback requires a status")
 		}
