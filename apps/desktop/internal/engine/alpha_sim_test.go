@@ -116,6 +116,58 @@ func TestSimulateAlphaPITAndMissingOpeningPrice(t *testing.T) {
 	}
 }
 
+func TestSimulateAlphaColumnDiscoveryUsesFrozenPrefix(t *testing.T) {
+	data := makeAlphaSimulationFixture()
+	future := data.Sessions[2].Assets["A"]
+	future.Groups = map[string]string{"industry": "X"}
+	data.Sessions[2].Assets["A"] = future
+	in := AlphaInput{Expression: "group_rank(signal, industry)", Settings: AlphaSettings{
+		EndDate: data.Sessions[1].Date, Neutralization: "NONE",
+	}}
+	if _, err := SimulateAlpha(t.Context(), data, in); err == nil || !strings.Contains(err.Error(), "Unknown group column: industry") {
+		t.Fatalf("group recorded after the end date became visible: %v", err)
+	}
+
+	last := data.Sessions[1].Assets["A"]
+	last.Groups = map[string]string{"industry": "X"}
+	last.Values["late_signal"] = new(5.0)
+	last.AvailableAt = data.Sessions[1].CloseAt.Add(time.Minute)
+	data.Sessions[1].Assets["A"] = last
+	in.Expression = "group_rank(late_signal, industry)"
+	in.Settings.EndDate = data.Sessions[2].Date
+	run, err := SimulateAlpha(t.Context(), data, in)
+	if err != nil || len(run.LastPositions) != 0 {
+		t.Fatalf("known but late columns affected the next open: positions=%+v, error=%v", run.LastPositions, err)
+	}
+
+	last.AvailableAt = data.Sessions[1].CloseAt
+	data.Sessions[1].Assets["A"] = last
+	run, err = SimulateAlpha(t.Context(), data, in)
+	if err != nil || len(run.LastPositions) != 1 || run.LastPositions[0].Asset != "A" {
+		t.Fatalf("on-time signal did not reach the next open: positions=%+v, error=%v", run.LastPositions, err)
+	}
+}
+
+func TestValidateAlphaDatasetUniverseLabel(t *testing.T) {
+	data := makeAlphaSimulationFixture()
+	for _, label := range []string{"A", "A0_", "A" + strings.Repeat("1", 23)} {
+		obs := data.Sessions[0].Assets["A"]
+		obs.Universes = []string{label}
+		data.Sessions[0].Assets["A"] = obs
+		if err := ValidateAlphaDataset(data); err != nil {
+			t.Errorf("valid membership %q rejected: %v", label, err)
+		}
+	}
+	for _, label := range []string{"", "ALL", "a", "_A", "1A", "Aé", "A\n", "A" + strings.Repeat("1", 24)} {
+		obs := data.Sessions[0].Assets["A"]
+		obs.Universes = []string{label}
+		data.Sessions[0].Assets["A"] = obs
+		if err := ValidateAlphaDataset(data); err == nil || !strings.Contains(err.Error(), "invalid universe membership") {
+			t.Errorf("invalid membership %q: %v", label, err)
+		}
+	}
+}
+
 func TestScreenAlphaRequiresBothSubUniverses(t *testing.T) {
 	run := AlphaRun{
 		Input: AlphaInput{Settings: AlphaSettings{Universe: "TOP3000"}},

@@ -18,7 +18,8 @@ func SimulateAlpha(ctx context.Context, data AlphaDataset, input AlphaInput) (Al
 	if err := ctx.Err(); err != nil {
 		return AlphaRun{}, err
 	}
-	if err := ValidateAlphaDataset(data); err != nil {
+	var schema alphaSchema
+	if err := validateAlphaDataset(data, &schema); err != nil {
 		return AlphaRun{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -38,7 +39,7 @@ func SimulateAlpha(ctx context.Context, data AlphaDataset, input AlphaInput) (Al
 		return AlphaRun{}, errors.New("no recorded sessions in the alpha simulation date range")
 	}
 
-	grid, err := newAlphaGrid(ctx, data, end, settings.Universe, *settings.Pasteurize)
+	grid, err := newAlphaGrid(ctx, data, end, schema, settings.Universe, *settings.Pasteurize)
 	if err != nil {
 		return AlphaRun{}, err
 	}
@@ -145,7 +146,7 @@ func normalizeAlphaSettings(s AlphaSettings, sessions []AlphaSession) (AlphaSett
 	if s.Universe == "" {
 		s.Universe = "ALL"
 	}
-	if !alphaLabel.MatchString(s.Universe) {
+	if !validAlphaLabel(s.Universe) {
 		return AlphaSettings{}, fmt.Errorf("invalid alpha universe %q", s.Universe)
 	}
 	s.Neutralization = strings.ToUpper(strings.TrimSpace(s.Neutralization))
@@ -182,8 +183,11 @@ func normalizeAlphaSettings(s AlphaSettings, sessions []AlphaSession) (AlphaSett
 }
 
 func parseAlphaDate(label string) (time.Time, bool) {
+	if len(label) != len(time.DateOnly) {
+		return time.Time{}, false
+	}
 	date, err := time.Parse(time.DateOnly, label)
-	return date, err == nil && date.Format(time.DateOnly) == label
+	return date, err == nil
 }
 
 type alphaMean struct {
